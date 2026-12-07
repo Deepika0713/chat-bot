@@ -1,83 +1,51 @@
-# Student Records API
+# Hybrid RAG Campus Helpdesk
 
-A minimal FastAPI REST API for managing student records. Data is stored in memory, so changes are reset when the server restarts.
+A local student onboarding chatbot that combines a FastAPI student-record API,
+Ollama-powered campus document search, and a Gradio chat interface.
+
+## Project layout
+
+```text
+api/        FastAPI student service
+chatbot/    Gradio app, Ollama tools, and RAG engine
+knowledge/  Main campus handbook
+docs/       Optional supplemental .txt and .pdf files for retrieval
+legacy/     Previous onboarding implementation, retained for reference
+```
 
 ## Requirements
 
 - Python 3.10 or later
+- Ollama installed and running locally
 
-## Install and run
-
-From the project directory:
+Install the Python dependencies:
 
 ```powershell
-python -m pip install fastapi uvicorn
-python -m uvicorn main:app --reload
+python -m pip install -r requirements.txt
 ```
 
-The API will be available at `http://127.0.0.1:8000`. Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
+Pull the chat and embedding models:
 
-## Student fields
-
-| Field | Type | Required |
-| --- | --- | --- |
-| `rollno` | integer | Yes |
-| `name` | string | Yes |
-| `fname` | string (father's name) | Yes |
-| `gender` | string | Yes |
-| `age` | integer or `null` | No |
-| `branch` | string or `null` | No |
-
-Two sample students are loaded when the application starts.
-
-## Endpoints
-
-| Method | URL | Description |
-| --- | --- | --- |
-| `GET` | `/` | Health check |
-| `GET` | `/students` | List all students; optionally filter by `rollno`, `gender`, and/or `branch` |
-| `GET` | `/students/{rollno}` | Get a student by roll number |
-| `POST` | `/students` | Add a student |
-| `DELETE` | `/students/{rollno}` | Delete a student by roll number |
-
-### Postman examples
-
-List students:
-
-```http
-GET http://127.0.0.1:8000/students
+```powershell
+ollama pull qwen3:1.7b
+ollama pull nomic-embed-text
 ```
 
-Filter students (filters can be combined):
+Start the services in separate terminals from the project directory:
 
-```http
-GET http://127.0.0.1:8000/students?gender=Female&branch=ECE
+```powershell
+python -m uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Create a student: use `POST http://127.0.0.1:8000/students`, then select **Body → raw → JSON**:
-
-```json
-{
-  "rollno": 3,
-  "name": "Charlie",
-  "fname": "David",
-  "gender": "Male",
-  "age": 20,
-  "branch": "CSE"
-}
+```powershell
+python -m chatbot.app
 ```
 
-The create endpoint also accepts query parameters or form data.
+The API is available at `http://127.0.0.1:8000` and the chat UI at
+`http://127.0.0.1:7860`. Student data is held in memory and resets when the API
+restarts. The first document search creates `.cache/rag_cache.npz`; later
+searches reuse its embeddings. Add `.txt` or `.pdf` reference files to `docs/`
+to include them in campus search.
 
-Delete a student:
-
-```http
-DELETE http://127.0.0.1:8000/students/3
-```
-
-### Response codes
-
-- `201 Created` — student added
-- `404 Not Found` — student does not exist
-- `409 Conflict` — a student already uses that roll number
-- `422 Unprocessable Entity` — student fields are missing or invalid
+The previous chatbot implementation is retained in `legacy/`; it is not used by
+the current app.

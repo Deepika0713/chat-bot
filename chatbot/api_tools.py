@@ -1,0 +1,109 @@
+"""Typed HTTP tools for the local FastAPI student service."""
+
+from typing import Any
+
+import requests
+
+
+API_BASE_URL = "http://127.0.0.1:8000"
+REQUEST_TIMEOUT = 10
+
+
+def _request_error(exc: requests.RequestException) -> dict[str, str]:
+    """Return a clear error when the local student API cannot be reached."""
+    return {
+        "error": (
+            f"Student API is unavailable at {API_BASE_URL}. "
+            "Start it with 'uvicorn api.main:app --reload'. "
+            f"Details: {exc}"
+        )
+    }
+
+
+def check_roll_exists(rollno: int) -> dict[str, Any]:
+    """Check a roll number before collecting or submitting registration details."""
+    try:
+        response = requests.get(
+            f"{API_BASE_URL}/students/{rollno}",
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        return _request_error(exc)
+
+    if response.status_code == 200:
+        return {"exists": True, "student": response.json()}
+    if response.status_code == 404:
+        return {"exists": False}
+    return {
+        "error": f"Student API returned HTTP {response.status_code}.",
+        "detail": response.text,
+    }
+
+
+def register_student(
+    rollno: int,
+    name: str,
+    fname: str,
+    gender: str,
+    age: int | None = None,
+    branch: str | None = None,
+) -> dict[str, Any]:
+    """Create a student after required details and user confirmation are collected."""
+    payload = {
+        "rollno": rollno,
+        "name": name,
+        "fname": fname,
+        "gender": gender,
+        "age": age,
+        "branch": branch,
+    }
+    try:
+        response = requests.post(
+            f"{API_BASE_URL}/students",
+            json=payload,
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        return _request_error(exc)
+
+    if response.status_code == 201:
+        return {"status": "created", "student": response.json()}
+    return {
+        "status": "error",
+        "http_status": response.status_code,
+        "detail": response.text,
+    }
+
+
+def lookup_students(
+    rollno: int | None = None,
+    gender: str | None = None,
+    branch: str | None = None,
+) -> dict[str, Any] | list[dict[str, Any]]:
+    """Find one student by roll number or list records with optional filters."""
+    path = f"{API_BASE_URL}/students"
+    params: dict[str, int | str] = {}
+    if rollno is not None:
+        path = f"{path}/{rollno}"
+    else:
+        if gender is not None:
+            params["gender"] = gender
+        if branch is not None:
+            params["branch"] = branch
+
+    try:
+        response = requests.get(path, params=params, timeout=REQUEST_TIMEOUT)
+    except requests.RequestException as exc:
+        return _request_error(exc)
+
+    if response.status_code == 200:
+        result = response.json()
+        if isinstance(result, (dict, list)):
+            return result
+        return {"error": "Student API returned an unexpected response."}
+    if response.status_code == 404:
+        return {"error": f"No student found with roll number {rollno}."}
+    return {
+        "error": f"Student API returned HTTP {response.status_code}.",
+        "detail": response.text,
+    }
