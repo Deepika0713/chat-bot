@@ -43,9 +43,19 @@ python -m chatbot.app
 
 The API is available at `http://127.0.0.1:8000` and the chat UI at
 `http://127.0.0.1:7860`. Student data is held in memory and resets when the API
-restarts. The first document search creates `.cache/rag_cache.npz`; later
-searches reuse its embeddings. Add `.txt` or `.pdf` reference files to `docs/`
-to include them in campus search.
+restarts. If port 7860 (or a requested `GRADIO_SERVER_PORT`) is unavailable, the
+app selects another port and Gradio prints the URL to open. To request a
+specific port, set `$env:GRADIO_SERVER_PORT = "7861"` in PowerShell before
+starting the chatbot. The first semantic search or index rebuild creates
+`vector_store_cache.npz`; later semantic searches reuse its embeddings while
+source files remain unchanged. The index includes
+`student_directory_records.pdf` in the project root when present, the supplied
+`chatbot/Student Directory Records.pdf` when present, and every `.txt` or
+`.pdf` file under `docs/`, as well as the campus handbook. Use the
+**Rebuild PDF Vector Index** button in Gradio to force re-embedding.
+Enrolled-student roster and count questions use the PDF directory; the FastAPI
+service has separate in-memory sample records for explicit live API checks and
+registration.
 
 The previous chatbot implementation is retained in `legacy/`; it is not used by
 the current app.

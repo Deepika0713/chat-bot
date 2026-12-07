@@ -1,47 +1,48 @@
-"""Run Ollama and the two local services from the project directory.
-
-Pull models:
-  ollama pull qwen3:1.7b
-  ollama pull nomic-embed-text
-
-Terminal 1 - student API:
-  uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
-
-Terminal 2 - Gradio chatbot:
-  python -m chatbot.app
-"""
+# Setup and run from the project root:
+#   ollama pull qwen3:1.7b
+#   ollama pull nomic-embed-text
+#   uvicorn api.main:app --reload
+#   python -m chatbot.app
+# If port 7860 is unavailable, set GRADIO_SERVER_PORT to another free port.
 
 from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
+import socket
 from typing import Any, Callable
 
 import gradio as gr
 import ollama
 
-from .api_tools import check_roll_exists, lookup_students, register_student
-from .rag_engine import search_campus_docs
+from .api_tools import (
+    check_roll_exists,
+    lookup_students,
+    register_student,
+    search_pdf_records,
+)
+from .rag_engine import answer_directory_record_query, rebuild_directory_vector_index
 
 
 CHAT_MODEL = "qwen3:1.7b"
 EMBED_MODEL = "nomic-embed-text"
+GRADIO_SERVER_PORT = int(os.environ.get("GRADIO_SERVER_PORT", "7860"))
 MAX_ITERATIONS = 5
 
 SYSTEM_PROMPT = """You are the Campus Helpdesk. Be concise and use tools when needed.
 Rules:
-- Use search_campus_docs for campus policy, fees, documents, hostel, or branch rules.
-- Use lookup_students to find or filter existing student records.
-- For registration, required fields are rollno, name, fname, and gender. Never invent missing fields.
-- As soon as rollno is provided for registration, call check_roll_exists before asking for other fields.
-- If the roll number is taken, do not register it. Ask for another.
-- Once required fields are known and the roll number is available, summarize the details and ask for confirmation before register_student.
-- Call register_student only after the user clearly confirms. Report API errors honestly.
-- Answer from tool results; never claim an action succeeded unless its tool confirms it."""
+- Use the PDF directory as the source of truth for enrolled-student questions, including counts or lists by gender and branch. Do not substitute FastAPI sample records for PDF records, even when asked who is currently enrolled.
+- Call search_pdf_records for other PDF member-record questions, including father's name, age, roll number, and directory summaries.
+- Use lookup_students or check_roll_exists only when the user explicitly asks for live FastAPI records.
+- Before register_student, collect rollno, name, fname, and gender; never invent missing values.
+- Check the roll number with check_roll_exists before registration. If already taken, do not register it.
+- Once required details are known and the roll number is available, ask for confirmation before register_student.
+- Answer from tool results and report API or search errors honestly."""
 
 TOOLS: list[Callable[..., Any]] = [
-    search_campus_docs,
+    search_pdf_records,
     check_roll_exists,
     register_student,
     lookup_students,
@@ -114,6 +115,10 @@ def _history_messages(history: list[Any] | None) -> list[dict[str, str]]:
 
 def respond(message: str, history: list[Any] | None) -> str:
     """Run a bounded Ollama tool-call loop and return a clean chat response."""
+    directory_answer = answer_directory_record_query(message)
+    if directory_answer is not None:
+        return directory_answer
+
     messages: list[Any] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         *_history_messages(history),
@@ -161,20 +166,60 @@ def respond(message: str, history: list[Any] | None) -> str:
     return "I couldn't complete that request within the tool-call limit. Please try again."
 
 
-if __name__ == "__main__":
-    interface_options: dict[str, Any] = {
-        "fn": respond,
-        "title": "Campus Helpdesk: Hybrid RAG + Student API (Qwen3 1.7B)",
-        "examples": [
-            "Which documents do I need to submit for admission?",
-            "What is the semester tuition fee and are scholarships available?",
-            "Show me the students currently enrolled in CSE.",
-            "I want to register a student, roll number 104.",
-        ],
-    }
-    if "type" in inspect.signature(gr.ChatInterface).parameters:
-        interface_options["type"] = "messages"
+def _available_gradio_port(requested_port: int) -> int:
+    """Use the requested port when bindable, otherwise ask Windows for a free one."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", requested_port))
+            return int(probe.getsockname()[1])
+        except OSError:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as fallback:
+                fallback.bind(("127.0.0.1", 0))
+                return int(fallback.getsockname()[1])
 
-    gr.ChatInterface(
-        **interface_options,
-    ).launch(server_name="127.0.0.1", server_port=7860)
+
+def _launch_gradio(interface: gr.Blocks) -> None:
+    server_port = _available_gradio_port(GRADIO_SERVER_PORT)
+    if server_port != GRADIO_SERVER_PORT:
+        print(
+            f"Port {GRADIO_SERVER_PORT} is unavailable; "
+            f"using port {server_port} instead."
+        )
+    try:
+        interface.launch(server_name="127.0.0.1", server_port=server_port)
+    except OSError as exc:
+        if "Cannot find empty port in range" not in str(exc):
+            raise
+        fallback_port = _available_gradio_port(0)
+        print(
+            f"Gradio could not use port {server_port}; "
+            f"retrying with port {fallback_port}."
+        )
+        interface.launch(server_name="127.0.0.1", server_port=fallback_port)
+
+
+if __name__ == "__main__":
+    with gr.Blocks() as interface:
+        gr.Markdown("# Campus Helpdesk: Hybrid RAG + Student API (Qwen3 1.7B)")
+        rebuild_button = gr.Button("Rebuild PDF Vector Index")
+        rebuild_status = gr.Textbox(label="Vector index status", interactive=False)
+        rebuild_button.click(
+            fn=rebuild_directory_vector_index,
+            outputs=rebuild_status,
+        )
+
+        interface_options: dict[str, Any] = {
+            "fn": respond,
+            "title": "Campus Helpdesk",
+            "examples": [
+                "Which documents do I need to submit for admission?",
+                "What is the semester tuition fee and are scholarships available?",
+                "Show me the students currently enrolled in CSE.",
+                "I want to register a student, roll number 104.",
+            ],
+        }
+        if "type" in inspect.signature(gr.ChatInterface).parameters:
+            interface_options["type"] = "messages"
+        gr.ChatInterface(**interface_options)
+
+    _launch_gradio(interface)

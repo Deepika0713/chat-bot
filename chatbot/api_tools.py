@@ -4,9 +4,19 @@ from typing import Any
 
 import requests
 
+from .rag_engine import answer_directory_record_query, search_directory_vectors
+
 
 API_BASE_URL = "http://127.0.0.1:8000"
 REQUEST_TIMEOUT = 10
+
+
+def search_pdf_records(query: str, top_k: int = 4) -> str:
+    """Search locally indexed directory records and campus reference documents."""
+    directory_answer = answer_directory_record_query(query)
+    if directory_answer is not None:
+        return directory_answer
+    return search_directory_vectors(query, top_k)
 
 
 def _request_error(exc: requests.RequestException) -> dict[str, str]:
