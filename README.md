@@ -1,83 +1,244 @@
-# Student Records API
+# DIIAI-20 — Build a Simple Python API Connected to Ollama
 
-A minimal FastAPI REST API for managing student records. Data is stored in memory, so changes are reset when the server restarts.
+**Internship Organization:** National Informatics Centre (NIC), Bhubaneswar  
+**Assignment ID:** DIIAI-20  
+**Assignment:** Build a Simple Python API Connected to Ollama
 
-## Requirements
+## Overview
 
-- Python 3.10 or later
+This assignment focuses on building a simple Python REST API that connects to a locally running Ollama server and interacts with a lightweight Large Language Model (LLM).
 
-## Install and run
+The application provides HTTP endpoints to check the server status and send user prompts to the Ollama model. It receives the model's response and returns it in JSON format.
 
-From the project directory:
+The project also includes basic error handling for missing user inputs and unavailable Ollama servers.
 
-```powershell
-python -m pip install fastapi uvicorn
-python -m uvicorn main:app --reload
+## Objectives
+
+- Install Ollama locally and download a lightweight language model.
+- Set up a Python project environment using preferred web and HTTP libraries.
+- Create a `GET` endpoint that returns the server status in JSON format.
+- Create a `POST` endpoint that accepts a user prompt and sends it to Ollama.
+- Return the generated model response through the API.
+- Implement basic error handling for missing inputs and unreachable Ollama servers.
+
+## Technologies Used
+
+| Technology | Purpose |
+|---|---|
+| Python | Backend programming language |
+| Ollama | Runs local Large Language Models |
+| FastAPI | Building REST API endpoints |
+| Uvicorn | Running the Python API server |
+| HTTP / JSON | Communication between the API and Ollama |
+
+## Architecture
+
+```text
+       User / API Client
+               |
+               v
+        Python REST API
+               |
+          GET / POST
+               |
+               v
+        API Request Handler
+               |
+               v
+          Ollama Server
+               |
+               v
+         Language Model
+               |
+               v
+        Generated Response
+               |
+               v
+        JSON API Response
 ```
 
-The API will be available at `http://127.0.0.1:8000`. Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
+## Installation and Setup
 
-## Student fields
+### 1. Install Ollama
 
-| Field | Type | Required |
-| --- | --- | --- |
-| `rollno` | integer | Yes |
-| `name` | string | Yes |
-| `fname` | string (father's name) | Yes |
-| `gender` | string | Yes |
-| `age` | integer or `null` | No |
-| `branch` | string or `null` | No |
+Download and install Ollama from:
 
-Two sample students are loaded when the application starts.
+https://ollama.com/download
 
-## Endpoints
+Verify the installation:
 
-| Method | URL | Description |
-| --- | --- | --- |
-| `GET` | `/` | Health check |
-| `GET` | `/students` | List all students; optionally filter by `rollno`, `gender`, and/or `branch` |
-| `GET` | `/students/{rollno}` | Get a student by roll number |
-| `POST` | `/students` | Add a student |
-| `DELETE` | `/students/{rollno}` | Delete a student by roll number |
+```bash
+ollama --version
+```
 
-### Postman examples
+### 2. Download a Lightweight Model
 
-List students:
+For example, download Llama 3.2:
+
+```bash
+ollama pull llama3.2
+```
+
+Run the model:
+
+```bash
+ollama run llama3.2
+```
+
+Ollama generally runs its local API server at:
+
+```text
+http://localhost:11434
+```
+
+### 3. Set Up the Python Environment
+
+Create a virtual environment:
+
+```bash
+python -m venv venv
+```
+
+Activate it.
+
+**Windows:**
+
+```bash
+venv\Scripts\activate
+```
+
+**Linux / macOS:**
+
+```bash
+source venv/bin/activate
+```
+
+### 4. Install Dependencies
+
+For a FastAPI implementation:
+
+```bash
+pip install fastapi uvicorn requests
+```
+
+## API Endpoints
+
+The application exposes the following endpoints.
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/` | Checks whether the Python API is running |
+| POST | `/generate` | Accepts a user prompt and returns the Ollama model response |
+
+*Note: These endpoint paths are illustrative. Update them to match the actual implementation.*
+
+## API Workflow
+
+### 1. GET Request — Server Status
+
+The GET endpoint checks the API status and returns a JSON response.
+
+Example:
 
 ```http
-GET http://127.0.0.1:8000/students
+GET http://127.0.0.1:8000/
 ```
 
-Filter students (filters can be combined):
-
-```http
-GET http://127.0.0.1:8000/students?gender=Female&branch=ECE
-```
-
-Create a student: use `POST http://127.0.0.1:8000/students`, then select **Body → raw → JSON**:
+Example response:
 
 ```json
 {
-  "rollno": 3,
-  "name": "Charlie",
-  "fname": "David",
-  "gender": "Male",
-  "age": 20,
-  "branch": "CSE"
+  "status": "success",
+  "message": "API is running"
 }
 ```
 
-The create endpoint also accepts query parameters or form data.
+### 2. POST Request — Generate Model Response
 
-Delete a student:
+The POST endpoint receives a user prompt, forwards it to Ollama, and returns the generated response.
+
+Example request:
 
 ```http
-DELETE http://127.0.0.1:8000/students/3
+POST http://127.0.0.1:8000/generate
 ```
 
-### Response codes
+Request body:
 
-- `201 Created` — student added
-- `404 Not Found` — student does not exist
-- `409 Conflict` — a student already uses that roll number
-- `422 Unprocessable Entity` — student fields are missing or invalid
+```json
+{
+  "prompt": "Explain Artificial Intelligence in simple words."
+}
+```
+
+Example response:
+
+```json
+{
+  "response": "Artificial Intelligence is a technology that enables machines to perform tasks that normally require human intelligence."
+}
+```
+
+*Example responses are illustrative; actual responses depend on the selected model.*
+
+## Running the Application
+
+Start the Ollama service and ensure the selected model is available.
+
+Run the Python API server:
+
+```bash
+uvicorn main:app --reload
+```
+
+The API will be available at:
+
+```text
+http://127.0.0.1:8000
+```
+
+If FastAPI is used, interactive API documentation is available at:
+
+```text
+http://127.0.0.1:8000/docs
+```
+
+## Error Handling
+
+The application should handle the following scenarios:
+
+| Error Scenario | Expected Handling |
+|---|---|
+| Missing prompt | Return an appropriate validation error |
+| Empty user input | Reject the request |
+| Ollama server unavailable | Return a meaningful connection error |
+| Model not installed | Display an appropriate model-related error |
+| Invalid API request | Return an appropriate HTTP error response |
+
+## Expected Outcome
+
+After completing the assignment:
+
+- The Python API server runs successfully.
+- The GET endpoint returns server status in JSON format.
+- The POST endpoint accepts user prompts.
+- The API communicates with the locally running Ollama server.
+- The selected LLM generates a response.
+- The generated response is returned to the client in JSON format.
+- Basic errors are handled appropriately.
+
+## Learning Outcomes
+
+- Understanding REST API development using Python.
+- Learning GET and POST HTTP methods.
+- Understanding client-server communication.
+- Connecting Python applications with locally hosted LLMs.
+- Working with Ollama and lightweight language models.
+- Processing JSON requests and responses.
+- Implementing basic API validation and error handling.
+
+---
+
+**Assignment:** DIIAI-20  
+**Project:** Python API Connected to Ollama  
+**Internship Organization:** National Informatics Centre (NIC), Bhubaneswar
