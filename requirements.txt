@@ -1,3 +1,4 @@
+# Use Python 3.12 on Windows; ONNX Runtime has no compatible Python 3.15 wheel.
 fastapi
 uvicorn
 ollama
@@ -6,3 +7,6 @@ gradio
 numpy
 pypdf
 pillow
+rapidocr-onnxruntime
+# Optional fallback when RapidOCR is unavailable:
+# easyocr

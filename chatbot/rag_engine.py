@@ -1,14 +1,15 @@
-"""Local multimodal PDF retrieval using Ollama, pypdf, Pillow, and NumPy."""
+"""Local PDF retrieval with embedded-image OCR and Ollama embeddings."""
 
 from __future__ import annotations
 
-import base64
 import hashlib
+import importlib
 import io
 import re
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import ollama
@@ -24,22 +25,15 @@ HANDBOOK_PATH = ROOT_DIR / "knowledge" / "campus_handbook.txt"
 CACHE_PATH = ROOT_DIR / "multimodal_vector_cache.npz"
 
 EMBED_MODEL = "nomic-embed-text"
-VISION_MODEL = "qwen2.5vl:3b"
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
 MIN_IMAGE_WIDTH = 100
 MIN_IMAGE_HEIGHT = 100
-CACHE_FORMAT_VERSION = 3
-VISION_PROMPT = (
-    "Return exactly two sections. First, 'Visible text (OCR):' followed by "
-    "the readable words from the image, each distinct word or phrase listed "
-    "once, preserving spelling and punctuation; do not repeat words to fill "
-    "space. If none are readable, write 'None'. Second, 'Visual description:' "
-    "followed by 2 concise factual sentences describing only what is visibly "
-    "shown. Never guess unreadable text."
-)
-MAX_IMAGE_OCR_CHARS = 2400
-MAX_IMAGE_DESCRIPTION_CHARS = 900
+CACHE_FORMAT_VERSION = 4
+OCR_PIPELINE_VERSION = "rapidocr-onnxruntime-easyocr-fallback-v1"
+
+_OCR_ENGINE: Any | None = None
+_OCR_ENGINE_NAME = "not used"
 
 
 @dataclass(frozen=True)
@@ -57,7 +51,7 @@ class VectorIndex:
     file_paths: list[str]
     file_hashes: list[str]
     skipped_images: int = 0
-    vision_warning: str = ""
+    ocr_engine: str = "not used"
 
 
 @dataclass(frozen=True)
@@ -118,12 +112,11 @@ def _index_fingerprint(
     values = (
         str(CACHE_FORMAT_VERSION),
         EMBED_MODEL,
-        VISION_MODEL,
+        OCR_PIPELINE_VERSION,
         str(CHUNK_SIZE),
         str(CHUNK_OVERLAP),
         str(MIN_IMAGE_WIDTH),
         str(MIN_IMAGE_HEIGHT),
-        VISION_PROMPT,
     )
     for value in values:
         digest.update(value.encode("utf-8"))
@@ -166,93 +159,83 @@ def _relative_source(path: Path) -> str:
         return str(path)
 
 
-def _vision_model_missing(error: ollama.ResponseError) -> bool:
-    message = str(error).casefold()
-    return getattr(error, "status_code", None) == 404 or (
-        "model" in message and "not found" in message
+def _get_ocr_engine() -> tuple[Any, str]:
+    """Load RapidOCR once, with a CPU-only EasyOCR fallback."""
+    global _OCR_ENGINE, _OCR_ENGINE_NAME
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE, _OCR_ENGINE_NAME
+
+    rapid_error: Exception | None = None
+    try:
+        rapidocr_module = importlib.import_module("rapidocr_onnxruntime")
+        _OCR_ENGINE = rapidocr_module.RapidOCR()
+        _OCR_ENGINE_NAME = "RapidOCR"
+        return _OCR_ENGINE, _OCR_ENGINE_NAME
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+        rapid_error = exc
+
+    try:
+        easyocr_module = importlib.import_module("easyocr")
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+        raise RuntimeError(
+            "Embedded-image OCR is unavailable. Install "
+            "`rapidocr-onnxruntime` or the optional `easyocr` fallback. "
+            f"RapidOCR initialization failed: {rapid_error}; EasyOCR: {exc}"
+        ) from exc
+
+    warnings.warn(
+        f"RapidOCR could not be initialized ({rapid_error}); using EasyOCR on CPU.",
+        RuntimeWarning,
+        stacklevel=2,
     )
+    try:
+        _OCR_ENGINE = easyocr_module.Reader(["en"], gpu=False)
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+        raise RuntimeError(
+            f"RapidOCR initialization failed ({rapid_error}) and EasyOCR "
+            f"could not be initialized: {exc}"
+        ) from exc
+    _OCR_ENGINE_NAME = "EasyOCR"
+    return _OCR_ENGINE, _OCR_ENGINE_NAME
 
 
-def _unique_ocr_lines(text: str, max_chars: int) -> str:
+def _extract_ocr_text(image_array: np.ndarray) -> str:
+    """Run the active local OCR engine and keep lines with confidence >= 0.5."""
+    engine, engine_name = _get_ocr_engine()
+    if engine_name == "RapidOCR":
+        results = engine(image_array)
+        if isinstance(results, tuple):
+            results = results[0]
+    else:
+        results = engine.readtext(image_array)
+
     lines: list[str] = []
-    seen: set[str] = set()
-    char_count = 0
-    for raw_line in text.splitlines():
-        line = " ".join(raw_line.split())
-        key = line.casefold()
-        if not line or key in seen:
+    for result in results or []:
+        if not isinstance(result, (tuple, list)) or len(result) < 3:
             continue
-        if char_count + len(line) > max_chars:
-            lines.append("[OCR output truncated]")
-            break
-        lines.append(line)
-        seen.add(key)
-        char_count += len(line)
-    return "\n".join(lines) or "None"
-
-
-def _clean_vision_output(text: str) -> str:
-    """Keep OCR readable and prevent repeated vision-model output from flooding chat."""
-    ocr_match = re.search(
-        r"Visible\s+text\s*\(OCR\)\s*:\s*(.*?)(?=Visual\s+description\s*:|$)",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    description_match = re.search(
-        r"Visual\s+description\s*:\s*(.*)$",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if not ocr_match and not description_match:
-        return _unique_ocr_lines(text, MAX_IMAGE_OCR_CHARS)
-
-    ocr_text = _unique_ocr_lines(
-        ocr_match.group(1).strip() if ocr_match else "None",
-        MAX_IMAGE_OCR_CHARS,
-    )
-    description = (
-        " ".join(description_match.group(1).split())[:MAX_IMAGE_DESCRIPTION_CHARS]
-        if description_match
-        else "No visual description was returned."
-    )
-    return (
-        f"Visible text (OCR):\n{ocr_text}\n\n"
-        f"Visual description:\n{description}"
-    )
-
-
-def _describe_image(image_bytes: bytes) -> str:
-    """Use the local vision model to transcribe and describe a PDF image."""
-    encoded_image = base64.b64encode(image_bytes).decode("ascii")
-    response = ollama.chat(
-        model=VISION_MODEL,
-        messages=[
-            {
-                "role": "user",
-                "content": VISION_PROMPT,
-                "images": [encoded_image],
-            }
-        ],
-        options={"num_predict": 384, "temperature": 0},
-    )
-    description = getattr(response.message, "content", "")
-    if not isinstance(description, str) or not description.strip():
-        raise RuntimeError(f"Ollama vision model {VISION_MODEL} returned no description.")
-    return _clean_vision_output(description.strip())
+        text = result[1]
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            confidence = float(result[2])
+        except (TypeError, ValueError):
+            continue
+        if confidence >= 0.5:
+            lines.append(" ".join(text.split()))
+    return "\n".join(lines)
 
 
 def _extract_pdf_chunks(
     path: Path,
     pdf_bytes: bytes,
     seen_image_hashes: set[str],
-    vision_available: bool,
-) -> tuple[list[IndexChunk], int, str, bool]:
+) -> tuple[list[IndexChunk], int, str]:
     """Extract selectable text and unique, sufficiently large embedded images."""
     source_file = _relative_source(path)
     chunks: list[IndexChunk] = []
     skipped_images = 0
-    vision_warning = ""
     reader = PdfReader(io.BytesIO(pdf_bytes))
+    used_ocr = False
 
     for page_number, page in enumerate(reader.pages, start=1):
         page_text = page.extract_text() or ""
@@ -274,8 +257,16 @@ def _extract_pdf_chunks(
             try:
                 with Image.open(io.BytesIO(image_bytes)) as image:
                     width, height = image.size
-                    image.verify()
-            except (UnidentifiedImageError, OSError) as exc:
+                    if width < MIN_IMAGE_WIDTH or height < MIN_IMAGE_HEIGHT:
+                        skipped_images += 1
+                        continue
+                    image_array = np.array(image.convert("RGB"))
+            except (
+                UnidentifiedImageError,
+                Image.DecompressionBombError,
+                OSError,
+                ValueError,
+            ) as exc:
                 warnings.warn(
                     f"Skipping unreadable embedded image {image_file.name!r} "
                     f"in {source_file}, page {page_number}: {exc}",
@@ -284,40 +275,39 @@ def _extract_pdf_chunks(
                 )
                 continue
 
-            if width < MIN_IMAGE_WIDTH or height < MIN_IMAGE_HEIGHT:
-                continue
             seen_image_hashes.add(image_hash)
-
-            if not vision_available:
-                skipped_images += 1
-                continue
-            try:
-                description = _describe_image(image_bytes)
-            except ollama.ResponseError as exc:
-                if not _vision_model_missing(exc):
-                    raise
-                vision_available = False
-                skipped_images += 1
-                vision_warning = (
-                    f"Vision model {VISION_MODEL} is not available locally; "
-                    "embedded image OCR/descriptions were skipped. "
-                    f"Pull it with `ollama pull {VISION_MODEL}` and rebuild the index."
+            ocr_text = _extract_ocr_text(image_array)
+            used_ocr = True
+            orientation = (
+                "landscape"
+                if width > height
+                else "portrait"
+                if height > width
+                else "square"
+            )
+            filename = path.name
+            if ocr_text:
+                image_context = (
+                    f"[Embedded Image OCR on {filename} Page {page_number} "
+                    f"({orientation}, {width}x{height})]: {ocr_text}"
                 )
-                continue
+            else:
+                image_context = (
+                    f"[Embedded Image on {filename} Page {page_number} "
+                    f"({orientation}, {width}x{height})]: "
+                    "Campus/academic visual graphic (no embedded text detected)"
+                )
 
             chunks.append(
                 IndexChunk(
-                    text=(
-                        f"[Image on {path.name} Page {page_number} - "
-                        f"{image_file.name}]: {description}"
-                    ),
+                    text=image_context,
                     source_file=source_file,
                     page_number=str(page_number),
                     content_type="IMAGE",
                 )
             )
 
-    return chunks, skipped_images, vision_warning, vision_available
+    return chunks, skipped_images, _OCR_ENGINE_NAME if used_ocr else "not used"
 
 
 def _extract_text_chunks(path: Path, text: str) -> list[IndexChunk]:
@@ -340,24 +330,22 @@ def _extract_all_chunks(
     chunks: list[IndexChunk] = []
     seen_image_hashes: set[str] = set()
     skipped_images = 0
-    vision_warning = ""
-    vision_available = True
+    ocr_engines: list[str] = []
 
     for path, content, _ in sources:
         if path.suffix.casefold() == ".pdf":
-            file_chunks, skipped, warning, vision_available = _extract_pdf_chunks(
+            file_chunks, skipped, ocr_engine = _extract_pdf_chunks(
                 path,
                 content,
                 seen_image_hashes,
-                vision_available,
             )
             chunks.extend(file_chunks)
             skipped_images += skipped
-            if warning and not vision_warning:
-                vision_warning = warning
+            if ocr_engine != "not used" and ocr_engine not in ocr_engines:
+                ocr_engines.append(ocr_engine)
         elif path.suffix.casefold() == ".txt":
             chunks.extend(_extract_text_chunks(path, content.decode("utf-8-sig")))
-    return chunks, skipped_images, vision_warning
+    return chunks, skipped_images, ", ".join(ocr_engines) or "not used"
 
 
 def _load_cached_index(
@@ -382,7 +370,7 @@ def _load_cached_index(
             content_types = cache["content_types"].tolist()
             embeddings = np.asarray(cache["embeddings"], dtype=np.float32)
             skipped_images = int(cache["skipped_images"].item())
-            vision_warning = str(cache["vision_warning"].item())
+            ocr_engine = str(cache["ocr_engine"].item())
     except (OSError, ValueError, KeyError) as exc:
         warnings.warn(
             f"Ignoring unreadable multimodal vector cache: {exc}",
@@ -422,7 +410,7 @@ def _load_cached_index(
         file_paths=file_paths,
         file_hashes=file_hashes,
         skipped_images=skipped_images,
-        vision_warning=vision_warning,
+        ocr_engine=ocr_engine,
     )
 
 
@@ -460,7 +448,7 @@ def _save_index(fingerprint: str, index: VectorIndex) -> None:
                 ),
                 embeddings=index.embeddings,
                 skipped_images=np.asarray(index.skipped_images),
-                vision_warning=np.asarray(index.vision_warning),
+                ocr_engine=np.asarray(index.ocr_engine),
             )
         temporary_path.replace(CACHE_PATH)
     finally:
@@ -474,7 +462,7 @@ def _build_index(
     file_hashes: list[str],
     fingerprint: str,
 ) -> VectorIndex:
-    chunks, skipped_images, vision_warning = _extract_all_chunks(sources)
+    chunks, skipped_images, ocr_engine = _extract_all_chunks(sources)
     vectors = [_embed(chunk.text) for chunk in chunks]
     if vectors:
         if any(
@@ -492,7 +480,7 @@ def _build_index(
         file_paths=file_paths,
         file_hashes=file_hashes,
         skipped_images=skipped_images,
-        vision_warning=vision_warning,
+        ocr_engine=ocr_engine,
     )
     _save_index(fingerprint, index)
     return index
@@ -504,12 +492,13 @@ def _index_status(index: VectorIndex, loaded: bool) -> str:
     action = "Loaded" if loaded else "Indexed"
     status = (
         f"{action} {text_count} text chunks and "
-        f"{image_count} embedded image descriptions."
+        f"{image_count} embedded image OCR/context chunks "
+        f"(OCR engine: {index.ocr_engine})."
     )
     if index.skipped_images:
-        status += f" Skipped {index.skipped_images} image(s)."
-    if index.vision_warning:
-        status += f" {index.vision_warning}"
+        status += (
+            f" Skipped {index.skipped_images} tiny or unreadable image(s)."
+        )
     return status
 
 
@@ -537,16 +526,35 @@ def rebuild_multimodal_index() -> str:
     return build_or_load_index(force_rebuild=True)
 
 
-def search_multimodal_docs(query: str, top_k: int = 4) -> str:
-    """Return the most similar text/image passages with source and page metadata."""
+def search_multimodal_docs_with_meta(
+    query: str,
+    top_k: int = 4,
+) -> dict[str, Any]:
+    """Return formatted passages and structured retrieval provenance."""
     if not query.strip():
-        return "Please provide a question to search."
+        return {
+            "formatted_text": "Please provide a question to search.",
+            "chunks_matched": 0,
+            "total_chunks": 0,
+            "sources": [],
+            "avg_relevance_pct": 0.0,
+            "top_relevance_pct": 0.0,
+        }
     if top_k < 1:
         raise ValueError("top_k must be at least 1.")
 
     index, _ = _get_or_build_index()
     if not index.chunks:
-        return "No selectable text or supported embedded images were found to search."
+        return {
+            "formatted_text": (
+                "No selectable text or supported embedded images were found to search."
+            ),
+            "chunks_matched": 0,
+            "total_chunks": 0,
+            "sources": [],
+            "avg_relevance_pct": 0.0,
+            "top_relevance_pct": 0.0,
+        }
 
     query_vector = _embed(query)
     if query_vector.ndim != 1 or query_vector.size != index.embeddings.shape[1]:
@@ -562,19 +570,62 @@ def search_multimodal_docs(query: str, top_k: int = 4) -> str:
         where=denominators != 0,
     )
     best_indices = np.argsort(similarities)[::-1][:top_k]
-    results = []
+    selected_scores = [
+        min(1.0, max(0.0, float(similarities[index])))
+        for index in best_indices
+    ]
+    total_score = sum(selected_scores)
+    sources: list[dict[str, Any]] = []
+    formatted_results: list[str] = []
     for position, chunk_index in enumerate(best_indices, start=1):
         chunk = index.chunks[chunk_index]
-        results.append(
-            f"[{position}. Score: {similarities[chunk_index]:.3f} | "
+        similarity = float(similarities[chunk_index])
+        score = min(1.0, max(0.0, similarity))
+        bounded_relevance = round(score * 100.0, 1)
+        share_pct = (
+            round(score / total_score * 100.0, 1)
+            if total_score
+            else 0.0
+        )
+        kind = "RAG-IMAGE" if chunk.content_type == "IMAGE" else "RAG-TEXT"
+        sources.append(
+            {
+                "source": chunk.source_file,
+                "page": chunk.page_number,
+                "kind": kind,
+                "similarity": similarity,
+                "score": score,
+                "share_pct": share_pct,
+                "relevance_pct": round(bounded_relevance, 1),
+                "preview": chunk.text[:240],
+            }
+        )
+        formatted_results.append(
+            f"[{position}. Score: {similarity:.3f} | "
             f"Source: {chunk.source_file} | Page: {chunk.page_number} | "
             f"Type: {chunk.content_type}]\n{chunk.text}"
         )
-    return "\n\n".join(results)
+    relevance_values = [source["relevance_pct"] for source in sources]
+    return {
+        "formatted_text": "\n\n".join(formatted_results),
+        "chunks_matched": len(sources),
+        "total_chunks": len(index.chunks),
+        "sources": sources,
+        "avg_relevance_pct": round(
+            sum(relevance_values) / len(relevance_values),
+            1,
+        ),
+        "top_relevance_pct": round(max(relevance_values, default=0.0), 1),
+    }
 
 
-def answer_pdf_image_query(query: str) -> str | None:
-    """Return indexed image OCR/descriptions directly for image-focused questions."""
+def search_multimodal_docs(query: str, top_k: int = 4) -> str:
+    """Return the most similar text/image passages with source and page metadata."""
+    return search_multimodal_docs_with_meta(query, top_k)["formatted_text"]
+
+
+def answer_pdf_image_query_with_meta(query: str) -> dict[str, Any] | None:
+    """Return a direct image answer with the exact indexed chunks it used."""
     if not re.search(
         r"\b(images?|photos?|pictures?|photographs?|graphics?|visuals?|ocr)\b"
         r"|image\s*#?\s*\d+|\b[\w.-]+\.(?:png|jpe?g|gif|webp)\b",
@@ -589,21 +640,32 @@ def answer_pdf_image_query(query: str) -> str | None:
     ]
     if not image_chunks:
         if index.skipped_images:
-            return (
-                "The PDF contains embedded images, but their OCR/descriptions are not "
-                f"indexed. Install `{VISION_MODEL}` with `ollama pull {VISION_MODEL}`, "
-                "then click **Rebuild Multimodal PDF Index**."
-            )
-        return "No embedded PDF images with OCR/descriptions were found in the index."
+            answer = "Embedded PDF images were skipped because they were tiny or unreadable."
+        else:
+            answer = "No embedded PDF images were found in the index."
+        return {
+            "answer": answer,
+            "chunks_matched": 0,
+            "total_chunks": len(index.chunks),
+            "sources": [],
+            "avg_relevance_pct": 0.0,
+            "top_relevance_pct": 0.0,
+        }
 
-    selected_chunk: IndexChunk | None = None
-    for chunk in image_chunks:
-        image_label = chunk.text.partition("]:")[0].rsplit(" - ", 1)[-1]
+    image_indices = [
+        position
+        for position, chunk in enumerate(index.chunks)
+        if chunk.content_type == "IMAGE"
+    ]
+    selected_index: int | None = None
+    for position in image_indices:
+        chunk = index.chunks[position]
+        image_label = Path(chunk.source_file).name
         if image_label.casefold() in query.casefold():
-            selected_chunk = chunk
+            selected_index = position
             break
 
-    if selected_chunk is None:
+    if selected_index is None:
         ordinal_patterns = (
             (
                 r"\b(?:first|1st)\s+(?:embedded\s+)?(?:image|photo|picture)\b"
@@ -623,18 +685,67 @@ def answer_pdf_image_query(query: str) -> str | None:
         )
         for pattern, position in ordinal_patterns:
             if re.search(pattern, query, flags=re.IGNORECASE):
-                if position < len(image_chunks):
-                    selected_chunk = image_chunks[position]
+                if position < len(image_indices):
+                    selected_index = image_indices[position]
                 break
 
-    if selected_chunk is not None:
-        selected_chunks = [selected_chunk]
+    if selected_index is not None:
+        selected_indices = [selected_index]
     else:
-        selected_chunks = image_chunks
-    heading = (
-        "Extracted OCR text and visual description from the PDF image(s):\n\n"
+        selected_indices = image_indices
+    selected_chunks = [index.chunks[position] for position in selected_indices]
+
+    query_vector = _embed(query)
+    if query_vector.ndim != 1 or query_vector.size != index.embeddings.shape[1]:
+        raise RuntimeError("Ollama returned a query embedding with an unexpected shape.")
+    selected_embeddings = index.embeddings[selected_indices]
+    denominators = (
+        np.linalg.norm(selected_embeddings, axis=1) * np.linalg.norm(query_vector)
     )
-    return heading + "\n\n".join(chunk.text for chunk in selected_chunks)
+    similarities = np.divide(
+        selected_embeddings @ query_vector,
+        denominators,
+        out=np.zeros(len(selected_indices), dtype=np.float32),
+        where=denominators != 0,
+    )
+    scores = [min(1.0, max(0.0, float(value))) for value in similarities]
+    total_score = sum(scores)
+    relevance_values = [round(score * 100.0, 1) for score in scores]
+
+    heading = "Extracted text and image context from embedded PDF image(s):\n\n"
+    return {
+        "answer": heading + "\n\n".join(chunk.text for chunk in selected_chunks),
+        "chunks_matched": len(selected_chunks),
+        "total_chunks": len(index.chunks),
+        "sources": [
+            {
+                "source": chunk.source_file,
+                "page": chunk.page_number,
+                "kind": "RAG-IMAGE",
+                "similarity": float(similarities[position]),
+                "score": scores[position],
+                "share_pct": (
+                    round(scores[position] / total_score * 100.0, 1)
+                    if total_score
+                    else 0.0
+                ),
+                "relevance_pct": relevance_values[position],
+                "preview": chunk.text[:240],
+            }
+            for position, chunk in enumerate(selected_chunks)
+        ],
+        "avg_relevance_pct": round(
+            sum(relevance_values) / len(relevance_values),
+            1,
+        ),
+        "top_relevance_pct": round(max(relevance_values, default=0.0), 1),
+    }
+
+
+def answer_pdf_image_query(query: str) -> str | None:
+    """Return indexed image OCR/descriptions directly for image-focused questions."""
+    result = answer_pdf_image_query_with_meta(query)
+    return str(result["answer"]) if result is not None else None
 
 
 def _directory_pdf_paths() -> list[Path]:
@@ -826,7 +937,10 @@ def answer_directory_record_query(query: str) -> str | None:
         for record in matches
     ]
     sources = ", ".join(dict.fromkeys(record.source_file for record in matches))
-    return f"{heading}\n{chr(10).join(details)}\nSource: {sources}"
+    return (
+        f"{heading}\n{chr(10).join(details)}"
+        f"\n\n> **Source:** `{sources}`"
+    )
 
 
 def search_directory_vectors(

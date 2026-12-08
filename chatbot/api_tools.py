@@ -7,12 +7,26 @@ import requests
 from .rag_engine import (
     answer_directory_record_query,
     answer_pdf_image_query,
-    search_multimodal_docs,
+    search_multimodal_docs_with_meta,
 )
+from .telemetry import current_turn_telemetry
 
 
 API_BASE_URL = "http://127.0.0.1:8000"
 REQUEST_TIMEOUT = 10
+
+
+def _record_fastapi_call(tool: str, endpoint: str) -> None:
+    telemetry = current_turn_telemetry()
+    if telemetry is None:
+        return
+    telemetry.add_source(endpoint, "FASTAPI")
+    telemetry.record_tool_call(
+        tool,
+        endpoint,
+        chunks_matched=telemetry.chunks_matched,
+        total_index_chunks=telemetry.total_index_chunks,
+    )
 
 
 def search_pdf_records(query: str, top_k: int = 4) -> str:
@@ -21,14 +35,23 @@ def search_pdf_records(query: str, top_k: int = 4) -> str:
     qwen3:1.7b should call this for student-directory tables, campus images,
     text visible inside images, and campus handbook or other reference details.
     """
-    passages = search_multimodal_docs(query, top_k)
+    metadata = search_multimodal_docs_with_meta(query, top_k)
+    telemetry = current_turn_telemetry()
+    if telemetry is not None:
+        telemetry.add_rag_results(metadata)
+        telemetry.record_tool_call(
+            "search_pdf_records",
+            "PDF/document multimodal retrieval",
+            chunks_matched=int(metadata["chunks_matched"]),
+            total_index_chunks=int(metadata["total_chunks"]),
+        )
     image_answer = answer_pdf_image_query(query)
     if image_answer is not None:
         return image_answer
     directory_answer = answer_directory_record_query(query)
     if directory_answer is not None:
         return directory_answer
-    return passages
+    return str(metadata["formatted_text"])
 
 
 def _request_error(exc: requests.RequestException) -> dict[str, str]:
@@ -44,6 +67,7 @@ def _request_error(exc: requests.RequestException) -> dict[str, str]:
 
 def check_roll_exists(rollno: int) -> dict[str, Any]:
     """Check a roll number before collecting or submitting registration details."""
+    _record_fastapi_call("check_roll_exists", "GET /students/{rollno}")
     try:
         response = requests.get(
             f"{API_BASE_URL}/students/{rollno}",
@@ -79,6 +103,7 @@ def register_student(
         "age": age,
         "branch": branch,
     }
+    _record_fastapi_call("register_student", "POST /students")
     try:
         response = requests.post(
             f"{API_BASE_URL}/students",
@@ -113,6 +138,12 @@ def lookup_students(
         if branch is not None:
             params["branch"] = branch
 
+    endpoint = (
+        "GET /students/{rollno}"
+        if rollno is not None
+        else "GET /students"
+    )
+    _record_fastapi_call("lookup_students", endpoint)
     try:
         response = requests.get(path, params=params, timeout=REQUEST_TIMEOUT)
     except requests.RequestException as exc:
