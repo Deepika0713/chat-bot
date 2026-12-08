@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .cache/
 vector_store_cache.npz
+multimodal_vector_cache.npz
 
 .venv/
 venv/

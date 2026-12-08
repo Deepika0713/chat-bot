@@ -1,6 +1,7 @@
 # Setup and run from the project root:
 #   ollama pull qwen3:1.7b
 #   ollama pull nomic-embed-text
+#   ollama pull qwen2.5vl:3b
 #   uvicorn api.main:app --reload
 #   python -m chatbot.app
 # If port 7860 is unavailable, set GRADIO_SERVER_PORT to another free port.
@@ -23,7 +24,11 @@ from .api_tools import (
     register_student,
     search_pdf_records,
 )
-from .rag_engine import answer_directory_record_query, rebuild_directory_vector_index
+from .rag_engine import (
+    answer_directory_record_query,
+    answer_pdf_image_query,
+    rebuild_multimodal_index,
+)
 
 
 CHAT_MODEL = "qwen3:1.7b"
@@ -34,7 +39,8 @@ MAX_ITERATIONS = 5
 SYSTEM_PROMPT = """You are the Campus Helpdesk. Be concise and use tools when needed.
 Rules:
 - Use the PDF directory as the source of truth for enrolled-student questions, including counts or lists by gender and branch. Do not substitute FastAPI sample records for PDF records, even when asked who is currently enrolled.
-- Call search_pdf_records for other PDF member-record questions, including father's name, age, roll number, and directory summaries.
+- Call search_pdf_records for student-directory tables, campus images or photos, OCR/text inside images, and handbook/reference details. This tool searches both selectable PDF text and vision-generated image descriptions.
+- For image questions, reproduce the tool's extracted OCR text and description; do not guess or claim an image lacks a description when tool output contains one.
 - Use lookup_students or check_roll_exists only when the user explicitly asks for live FastAPI records.
 - Before register_student, collect rollno, name, fname, and gender; never invent missing values.
 - Check the roll number with check_roll_exists before registration. If already taken, do not register it.
@@ -115,6 +121,10 @@ def _history_messages(history: list[Any] | None) -> list[dict[str, str]]:
 
 def respond(message: str, history: list[Any] | None) -> str:
     """Run a bounded Ollama tool-call loop and return a clean chat response."""
+    image_answer = answer_pdf_image_query(message)
+    if image_answer is not None:
+        return image_answer
+
     directory_answer = answer_directory_record_query(message)
     if directory_answer is not None:
         return directory_answer
@@ -201,10 +211,10 @@ def _launch_gradio(interface: gr.Blocks) -> None:
 if __name__ == "__main__":
     with gr.Blocks() as interface:
         gr.Markdown("# Campus Helpdesk: Hybrid RAG + Student API (Qwen3 1.7B)")
-        rebuild_button = gr.Button("Rebuild PDF Vector Index")
+        rebuild_button = gr.Button("Rebuild Multimodal PDF Index")
         rebuild_status = gr.Textbox(label="Vector index status", interactive=False)
         rebuild_button.click(
-            fn=rebuild_directory_vector_index,
+            fn=rebuild_multimodal_index,
             outputs=rebuild_status,
         )
 
@@ -212,10 +222,10 @@ if __name__ == "__main__":
             "fn": respond,
             "title": "Campus Helpdesk",
             "examples": [
-                "Which documents do I need to submit for admission?",
-                "What is the semester tuition fee and are scholarships available?",
-                "Show me the students currently enrolled in CSE.",
-                "I want to register a student, roll number 104.",
+                "What text is written on the campus photo in the PDF?",
+                "Describe all the images included in student_directory_records.pdf",
+                "List all CSE students from the PDF directory",
+                "Register a new student in FastAPI",
             ],
         }
         if "type" in inspect.signature(gr.ChatInterface).parameters:

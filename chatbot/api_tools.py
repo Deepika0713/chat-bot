@@ -4,7 +4,11 @@ from typing import Any
 
 import requests
 
-from .rag_engine import answer_directory_record_query, search_directory_vectors
+from .rag_engine import (
+    answer_directory_record_query,
+    answer_pdf_image_query,
+    search_multimodal_docs,
+)
 
 
 API_BASE_URL = "http://127.0.0.1:8000"
@@ -12,11 +16,19 @@ REQUEST_TIMEOUT = 10
 
 
 def search_pdf_records(query: str, top_k: int = 4) -> str:
-    """Search locally indexed directory records and campus reference documents."""
+    """Search PDF tables, campus images/OCR, and handbook details with multimodal RAG.
+
+    qwen3:1.7b should call this for student-directory tables, campus images,
+    text visible inside images, and campus handbook or other reference details.
+    """
+    passages = search_multimodal_docs(query, top_k)
+    image_answer = answer_pdf_image_query(query)
+    if image_answer is not None:
+        return image_answer
     directory_answer = answer_directory_record_query(query)
     if directory_answer is not None:
         return directory_answer
-    return search_directory_vectors(query, top_k)
+    return passages
 
 
 def _request_error(exc: requests.RequestException) -> dict[str, str]:

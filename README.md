@@ -29,6 +29,7 @@ Pull the chat and embedding models:
 ```powershell
 ollama pull qwen3:1.7b
 ollama pull nomic-embed-text
+ollama pull qwen2.5vl:3b
 ```
 
 Start the services in separate terminals from the project directory:
@@ -46,13 +47,17 @@ The API is available at `http://127.0.0.1:8000` and the chat UI at
 restarts. If port 7860 (or a requested `GRADIO_SERVER_PORT`) is unavailable, the
 app selects another port and Gradio prints the URL to open. To request a
 specific port, set `$env:GRADIO_SERVER_PORT = "7861"` in PowerShell before
-starting the chatbot. The first semantic search or index rebuild creates
-`vector_store_cache.npz`; later semantic searches reuse its embeddings while
-source files remain unchanged. The index includes
+starting the chatbot. The first multimodal search or index rebuild creates
+`multimodal_vector_cache.npz`; later searches reuse cached text/image embeddings
+while source files and model settings remain unchanged. PDF images are OCRed
+and described with `qwen2.5vl:3b` during indexing. If that model is unavailable,
+selectable text is still indexed and the Gradio status reports skipped images.
+The index includes
 `student_directory_records.pdf` in the project root when present, the supplied
 `chatbot/Student Directory Records.pdf` when present, and every `.txt` or
 `.pdf` file under `docs/`, as well as the campus handbook. Use the
-**Rebuild PDF Vector Index** button in Gradio to force re-embedding.
+**Rebuild Multimodal PDF Index** button in Gradio to force re-extraction and
+re-embedding.
 Enrolled-student roster and count questions use the PDF directory; the FastAPI
 service has separate in-memory sample records for explicit live API checks and
 registration.

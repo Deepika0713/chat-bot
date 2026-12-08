@@ -1,8 +1,10 @@
-"""Local document retrieval using Ollama embeddings and a persistent NumPy index."""
+"""Local multimodal PDF retrieval using Ollama, pypdf, Pillow, and NumPy."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import re
 import warnings
 from dataclasses import dataclass
@@ -10,26 +12,52 @@ from pathlib import Path
 
 import numpy as np
 import ollama
+from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-HANDBOOK_PATH = ROOT_DIR / "knowledge" / "campus_handbook.txt"
 ROOT_DIRECTORY_PDF = ROOT_DIR / "student_directory_records.pdf"
 EXISTING_DIRECTORY_PDF = Path(__file__).with_name("Student Directory Records.pdf")
 DOCS_DIR = ROOT_DIR / "docs"
-CACHE_PATH = ROOT_DIR / "vector_store_cache.npz"
+HANDBOOK_PATH = ROOT_DIR / "knowledge" / "campus_handbook.txt"
+CACHE_PATH = ROOT_DIR / "multimodal_vector_cache.npz"
+
 EMBED_MODEL = "nomic-embed-text"
+VISION_MODEL = "qwen2.5vl:3b"
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
+MIN_IMAGE_WIDTH = 100
+MIN_IMAGE_HEIGHT = 100
+CACHE_FORMAT_VERSION = 3
+VISION_PROMPT = (
+    "Return exactly two sections. First, 'Visible text (OCR):' followed by "
+    "the readable words from the image, each distinct word or phrase listed "
+    "once, preserving spelling and punctuation; do not repeat words to fill "
+    "space. If none are readable, write 'None'. Second, 'Visual description:' "
+    "followed by 2 concise factual sentences describing only what is visibly "
+    "shown. Never guess unreadable text."
+)
+MAX_IMAGE_OCR_CHARS = 2400
+MAX_IMAGE_DESCRIPTION_CHARS = 900
+
+
+@dataclass(frozen=True)
+class IndexChunk:
+    text: str
+    source_file: str
+    page_number: str
+    content_type: str
 
 
 @dataclass
 class VectorIndex:
-    chunks: list[str]
-    source_files: list[str]
-    page_or_chunks: list[str]
+    chunks: list[IndexChunk]
     embeddings: np.ndarray
+    file_paths: list[str]
+    file_hashes: list[str]
+    skipped_images: int = 0
+    vision_warning: str = ""
 
 
 @dataclass(frozen=True)
@@ -43,58 +71,584 @@ class DirectoryRecord:
     source_file: str
 
 
-def _read_sources() -> list[tuple[str, str, str]]:
-    """Return each readable text source unit with its source and page label."""
-    source_paths = [HANDBOOK_PATH, ROOT_DIRECTORY_PDF, EXISTING_DIRECTORY_PDF]
-    if DOCS_DIR.is_dir():
-        source_paths.extend(
-            path
-            for path in DOCS_DIR.rglob("*")
-            if path.is_file() and path.suffix.casefold() in {".txt", ".pdf"}
-        )
+def _source_paths() -> list[Path]:
+    """Find the requested directory PDF and all supported local reference files."""
+    candidates = [
+        ROOT_DIRECTORY_PDF,
+        EXISTING_DIRECTORY_PDF,
+        HANDBOOK_PATH,
+    ]
 
-    documents: list[tuple[str, str, str]] = []
-    seen_paths: set[Path] = set()
-    for path in sorted(source_paths, key=lambda item: str(item).casefold()):
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
         resolved_path = path.resolve()
-        if resolved_path in seen_paths or not path.is_file():
+        if path.is_file() and resolved_path not in seen:
+            paths.append(path)
+            seen.add(resolved_path)
+    if DOCS_DIR.is_dir():
+        for path in sorted(DOCS_DIR.rglob("*"), key=lambda item: str(item).casefold()):
+            resolved_path = path.resolve()
+            if (
+                path.is_file()
+                and path.suffix.casefold() in {".pdf", ".txt"}
+                and resolved_path not in seen
+            ):
+                paths.append(path)
+                seen.add(resolved_path)
+    return paths
+
+
+def _source_files() -> list[tuple[Path, bytes, str]]:
+    """Read each source once and return its bytes and SHA-256 digest."""
+    sources = []
+    for path in _source_paths():
+        content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        sources.append((path, content, digest))
+    return sources
+
+
+def _index_fingerprint(
+    file_paths: list[str],
+    file_hashes: list[str],
+) -> str:
+    """Include source hashes and all model/chunk settings in the cache key."""
+    digest = hashlib.sha256()
+    values = (
+        str(CACHE_FORMAT_VERSION),
+        EMBED_MODEL,
+        VISION_MODEL,
+        str(CHUNK_SIZE),
+        str(CHUNK_OVERLAP),
+        str(MIN_IMAGE_WIDTH),
+        str(MIN_IMAGE_HEIGHT),
+        VISION_PROMPT,
+    )
+    for value in values:
+        digest.update(value.encode("utf-8"))
+        digest.update(b"\0")
+    for path, file_hash in zip(file_paths, file_hashes):
+        digest.update(path.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(file_hash.encode("ascii"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _split_into_chunks(text: str) -> list[str]:
+    """Split normalized text into overlapping, whitespace-cleaned chunks."""
+    normalized = " ".join(text.split())
+    if not normalized:
+        return []
+
+    chunks: list[str] = []
+    start = 0
+    while start < len(normalized):
+        end = min(start + CHUNK_SIZE, len(normalized))
+        if end < len(normalized):
+            boundary = normalized.rfind(" ", start, end)
+            if boundary > start:
+                end = boundary
+        chunk = normalized[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= len(normalized):
+            break
+        start = max(start + 1, end - CHUNK_OVERLAP)
+    return chunks
+
+
+def _relative_source(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT_DIR))
+    except ValueError:
+        return str(path)
+
+
+def _vision_model_missing(error: ollama.ResponseError) -> bool:
+    message = str(error).casefold()
+    return getattr(error, "status_code", None) == 404 or (
+        "model" in message and "not found" in message
+    )
+
+
+def _unique_ocr_lines(text: str, max_chars: int) -> str:
+    lines: list[str] = []
+    seen: set[str] = set()
+    char_count = 0
+    for raw_line in text.splitlines():
+        line = " ".join(raw_line.split())
+        key = line.casefold()
+        if not line or key in seen:
             continue
-        seen_paths.add(resolved_path)
-        source_file = str(path.relative_to(ROOT_DIR))
+        if char_count + len(line) > max_chars:
+            lines.append("[OCR output truncated]")
+            break
+        lines.append(line)
+        seen.add(key)
+        char_count += len(line)
+    return "\n".join(lines) or "None"
+
+
+def _clean_vision_output(text: str) -> str:
+    """Keep OCR readable and prevent repeated vision-model output from flooding chat."""
+    ocr_match = re.search(
+        r"Visible\s+text\s*\(OCR\)\s*:\s*(.*?)(?=Visual\s+description\s*:|$)",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    description_match = re.search(
+        r"Visual\s+description\s*:\s*(.*)$",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not ocr_match and not description_match:
+        return _unique_ocr_lines(text, MAX_IMAGE_OCR_CHARS)
+
+    ocr_text = _unique_ocr_lines(
+        ocr_match.group(1).strip() if ocr_match else "None",
+        MAX_IMAGE_OCR_CHARS,
+    )
+    description = (
+        " ".join(description_match.group(1).split())[:MAX_IMAGE_DESCRIPTION_CHARS]
+        if description_match
+        else "No visual description was returned."
+    )
+    return (
+        f"Visible text (OCR):\n{ocr_text}\n\n"
+        f"Visual description:\n{description}"
+    )
+
+
+def _describe_image(image_bytes: bytes) -> str:
+    """Use the local vision model to transcribe and describe a PDF image."""
+    encoded_image = base64.b64encode(image_bytes).decode("ascii")
+    response = ollama.chat(
+        model=VISION_MODEL,
+        messages=[
+            {
+                "role": "user",
+                "content": VISION_PROMPT,
+                "images": [encoded_image],
+            }
+        ],
+        options={"num_predict": 384, "temperature": 0},
+    )
+    description = getattr(response.message, "content", "")
+    if not isinstance(description, str) or not description.strip():
+        raise RuntimeError(f"Ollama vision model {VISION_MODEL} returned no description.")
+    return _clean_vision_output(description.strip())
+
+
+def _extract_pdf_chunks(
+    path: Path,
+    pdf_bytes: bytes,
+    seen_image_hashes: set[str],
+    vision_available: bool,
+) -> tuple[list[IndexChunk], int, str, bool]:
+    """Extract selectable text and unique, sufficiently large embedded images."""
+    source_file = _relative_source(path)
+    chunks: list[IndexChunk] = []
+    skipped_images = 0
+    vision_warning = ""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+
+    for page_number, page in enumerate(reader.pages, start=1):
+        page_text = page.extract_text() or ""
+        for chunk_number, text_chunk in enumerate(_split_into_chunks(page_text), start=1):
+            chunks.append(
+                IndexChunk(
+                    text=text_chunk,
+                    source_file=source_file,
+                    page_number=f"{page_number} (chunk {chunk_number})",
+                    content_type="TEXT",
+                )
+            )
+
+        for image_file in page.images:
+            image_bytes = image_file.data
+            image_hash = hashlib.sha256(image_bytes).hexdigest()
+            if image_hash in seen_image_hashes:
+                continue
+            try:
+                with Image.open(io.BytesIO(image_bytes)) as image:
+                    width, height = image.size
+                    image.verify()
+            except (UnidentifiedImageError, OSError) as exc:
+                warnings.warn(
+                    f"Skipping unreadable embedded image {image_file.name!r} "
+                    f"in {source_file}, page {page_number}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            if width < MIN_IMAGE_WIDTH or height < MIN_IMAGE_HEIGHT:
+                continue
+            seen_image_hashes.add(image_hash)
+
+            if not vision_available:
+                skipped_images += 1
+                continue
+            try:
+                description = _describe_image(image_bytes)
+            except ollama.ResponseError as exc:
+                if not _vision_model_missing(exc):
+                    raise
+                vision_available = False
+                skipped_images += 1
+                vision_warning = (
+                    f"Vision model {VISION_MODEL} is not available locally; "
+                    "embedded image OCR/descriptions were skipped. "
+                    f"Pull it with `ollama pull {VISION_MODEL}` and rebuild the index."
+                )
+                continue
+
+            chunks.append(
+                IndexChunk(
+                    text=(
+                        f"[Image on {path.name} Page {page_number} - "
+                        f"{image_file.name}]: {description}"
+                    ),
+                    source_file=source_file,
+                    page_number=str(page_number),
+                    content_type="IMAGE",
+                )
+            )
+
+    return chunks, skipped_images, vision_warning, vision_available
+
+
+def _extract_text_chunks(path: Path, text: str) -> list[IndexChunk]:
+    """Create labeled text chunks for a plain-text reference file."""
+    source_file = _relative_source(path)
+    return [
+        IndexChunk(
+            text=chunk,
+            source_file=source_file,
+            page_number=f"chunk {number}",
+            content_type="TEXT",
+        )
+        for number, chunk in enumerate(_split_into_chunks(text), start=1)
+    ]
+
+
+def _extract_all_chunks(
+    sources: list[tuple[Path, bytes, str]],
+) -> tuple[list[IndexChunk], int, str]:
+    chunks: list[IndexChunk] = []
+    seen_image_hashes: set[str] = set()
+    skipped_images = 0
+    vision_warning = ""
+    vision_available = True
+
+    for path, content, _ in sources:
         if path.suffix.casefold() == ".pdf":
-            for page_number, page in enumerate(PdfReader(path).pages, start=1):
-                text = page.extract_text() or ""
-                if text.strip():
-                    documents.append((source_file, f"page {page_number}", text))
-        else:
-            text = path.read_text(encoding="utf-8")
-            if text.strip():
-                documents.append((source_file, "text", text))
-    return documents
+            file_chunks, skipped, warning, vision_available = _extract_pdf_chunks(
+                path,
+                content,
+                seen_image_hashes,
+                vision_available,
+            )
+            chunks.extend(file_chunks)
+            skipped_images += skipped
+            if warning and not vision_warning:
+                vision_warning = warning
+        elif path.suffix.casefold() == ".txt":
+            chunks.extend(_extract_text_chunks(path, content.decode("utf-8-sig")))
+    return chunks, skipped_images, vision_warning
+
+
+def _load_cached_index(
+    fingerprint: str,
+    file_paths: list[str],
+    file_hashes: list[str],
+) -> VectorIndex | None:
+    if not CACHE_PATH.is_file():
+        return None
+    try:
+        with np.load(CACHE_PATH, allow_pickle=False) as cache:
+            if (
+                int(cache["format_version"].item()) != CACHE_FORMAT_VERSION
+                or str(cache["fingerprint"].item()) != fingerprint
+            ):
+                return None
+            cached_paths = cache["file_paths"].tolist()
+            cached_hashes = cache["file_hashes"].tolist()
+            texts = cache["chunks"].tolist()
+            source_files = cache["source_files"].tolist()
+            page_numbers = cache["page_numbers"].tolist()
+            content_types = cache["content_types"].tolist()
+            embeddings = np.asarray(cache["embeddings"], dtype=np.float32)
+            skipped_images = int(cache["skipped_images"].item())
+            vision_warning = str(cache["vision_warning"].item())
+    except (OSError, ValueError, KeyError) as exc:
+        warnings.warn(
+            f"Ignoring unreadable multimodal vector cache: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+    count = len(texts)
+    if (
+        cached_paths != file_paths
+        or cached_hashes != file_hashes
+        or embeddings.ndim != 2
+        or not (
+            len(source_files)
+            == len(page_numbers)
+            == len(content_types)
+            == count
+            == embeddings.shape[0]
+        )
+        or any(kind not in {"TEXT", "IMAGE"} for kind in content_types)
+    ):
+        return None
+
+    chunks = [
+        IndexChunk(text, source, page, content_type)
+        for text, source, page, content_type in zip(
+            texts,
+            source_files,
+            page_numbers,
+            content_types,
+        )
+    ]
+    return VectorIndex(
+        chunks=chunks,
+        embeddings=embeddings,
+        file_paths=file_paths,
+        file_hashes=file_hashes,
+        skipped_images=skipped_images,
+        vision_warning=vision_warning,
+    )
+
+
+def _embed(text: str) -> np.ndarray:
+    result = ollama.embeddings(model=EMBED_MODEL, prompt=text)
+    vector = result.get("embedding")
+    if not isinstance(vector, list) or not vector:
+        raise RuntimeError("Ollama returned an empty or invalid embedding.")
+    return np.asarray(vector, dtype=np.float32)
+
+
+def _save_index(fingerprint: str, index: VectorIndex) -> None:
+    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = CACHE_PATH.with_name(f"{CACHE_PATH.name}.tmp")
+    try:
+        with temporary_path.open("wb") as cache_file:
+            np.savez_compressed(
+                cache_file,
+                format_version=np.asarray(CACHE_FORMAT_VERSION),
+                fingerprint=np.asarray(fingerprint),
+                file_paths=np.asarray(index.file_paths, dtype=np.str_),
+                file_hashes=np.asarray(index.file_hashes, dtype=np.str_),
+                chunks=np.asarray([chunk.text for chunk in index.chunks], dtype=np.str_),
+                source_files=np.asarray(
+                    [chunk.source_file for chunk in index.chunks],
+                    dtype=np.str_,
+                ),
+                page_numbers=np.asarray(
+                    [chunk.page_number for chunk in index.chunks],
+                    dtype=np.str_,
+                ),
+                content_types=np.asarray(
+                    [chunk.content_type for chunk in index.chunks],
+                    dtype=np.str_,
+                ),
+                embeddings=index.embeddings,
+                skipped_images=np.asarray(index.skipped_images),
+                vision_warning=np.asarray(index.vision_warning),
+            )
+        temporary_path.replace(CACHE_PATH)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _build_index(
+    sources: list[tuple[Path, bytes, str]],
+    file_paths: list[str],
+    file_hashes: list[str],
+    fingerprint: str,
+) -> VectorIndex:
+    chunks, skipped_images, vision_warning = _extract_all_chunks(sources)
+    vectors = [_embed(chunk.text) for chunk in chunks]
+    if vectors:
+        if any(
+            vector.ndim != 1 or vector.size != vectors[0].size
+            for vector in vectors
+        ):
+            raise RuntimeError("Ollama returned embeddings with inconsistent dimensions.")
+        embeddings = np.stack(vectors).astype(np.float32, copy=False)
+    else:
+        embeddings = np.empty((0, 0), dtype=np.float32)
+
+    index = VectorIndex(
+        chunks=chunks,
+        embeddings=embeddings,
+        file_paths=file_paths,
+        file_hashes=file_hashes,
+        skipped_images=skipped_images,
+        vision_warning=vision_warning,
+    )
+    _save_index(fingerprint, index)
+    return index
+
+
+def _index_status(index: VectorIndex, loaded: bool) -> str:
+    text_count = sum(chunk.content_type == "TEXT" for chunk in index.chunks)
+    image_count = sum(chunk.content_type == "IMAGE" for chunk in index.chunks)
+    action = "Loaded" if loaded else "Indexed"
+    status = (
+        f"{action} {text_count} text chunks and "
+        f"{image_count} embedded image descriptions."
+    )
+    if index.skipped_images:
+        status += f" Skipped {index.skipped_images} image(s)."
+    if index.vision_warning:
+        status += f" {index.vision_warning}"
+    return status
+
+
+def _get_or_build_index(force_rebuild: bool = False) -> tuple[VectorIndex, bool]:
+    sources = _source_files()
+    file_paths = [_relative_source(path) for path, _, _ in sources]
+    file_hashes = [file_hash for _, _, file_hash in sources]
+    fingerprint = _index_fingerprint(file_paths, file_hashes)
+
+    if not force_rebuild:
+        cached_index = _load_cached_index(fingerprint, file_paths, file_hashes)
+        if cached_index is not None:
+            return cached_index, True
+    return _build_index(sources, file_paths, file_hashes, fingerprint), False
+
+
+def build_or_load_index(force_rebuild: bool = False) -> str:
+    """Build the multimodal index or load its cache and return an index summary."""
+    index, loaded = _get_or_build_index(force_rebuild=force_rebuild)
+    return _index_status(index, loaded)
+
+
+def rebuild_multimodal_index() -> str:
+    """Force re-extraction and re-embedding of all supported local documents."""
+    return build_or_load_index(force_rebuild=True)
+
+
+def search_multimodal_docs(query: str, top_k: int = 4) -> str:
+    """Return the most similar text/image passages with source and page metadata."""
+    if not query.strip():
+        return "Please provide a question to search."
+    if top_k < 1:
+        raise ValueError("top_k must be at least 1.")
+
+    index, _ = _get_or_build_index()
+    if not index.chunks:
+        return "No selectable text or supported embedded images were found to search."
+
+    query_vector = _embed(query)
+    if query_vector.ndim != 1 or query_vector.size != index.embeddings.shape[1]:
+        raise RuntimeError("Ollama returned a query embedding with an unexpected shape.")
+
+    denominators = (
+        np.linalg.norm(index.embeddings, axis=1) * np.linalg.norm(query_vector)
+    )
+    similarities = np.divide(
+        index.embeddings @ query_vector,
+        denominators,
+        out=np.zeros(len(index.chunks), dtype=np.float32),
+        where=denominators != 0,
+    )
+    best_indices = np.argsort(similarities)[::-1][:top_k]
+    results = []
+    for position, chunk_index in enumerate(best_indices, start=1):
+        chunk = index.chunks[chunk_index]
+        results.append(
+            f"[{position}. Score: {similarities[chunk_index]:.3f} | "
+            f"Source: {chunk.source_file} | Page: {chunk.page_number} | "
+            f"Type: {chunk.content_type}]\n{chunk.text}"
+        )
+    return "\n\n".join(results)
+
+
+def answer_pdf_image_query(query: str) -> str | None:
+    """Return indexed image OCR/descriptions directly for image-focused questions."""
+    if not re.search(
+        r"\b(images?|photos?|pictures?|photographs?|graphics?|visuals?|ocr)\b"
+        r"|image\s*#?\s*\d+|\b[\w.-]+\.(?:png|jpe?g|gif|webp)\b",
+        query,
+        flags=re.IGNORECASE,
+    ):
+        return None
+
+    index, _ = _get_or_build_index()
+    image_chunks = [
+        chunk for chunk in index.chunks if chunk.content_type == "IMAGE"
+    ]
+    if not image_chunks:
+        if index.skipped_images:
+            return (
+                "The PDF contains embedded images, but their OCR/descriptions are not "
+                f"indexed. Install `{VISION_MODEL}` with `ollama pull {VISION_MODEL}`, "
+                "then click **Rebuild Multimodal PDF Index**."
+            )
+        return "No embedded PDF images with OCR/descriptions were found in the index."
+
+    selected_chunk: IndexChunk | None = None
+    for chunk in image_chunks:
+        image_label = chunk.text.partition("]:")[0].rsplit(" - ", 1)[-1]
+        if image_label.casefold() in query.casefold():
+            selected_chunk = chunk
+            break
+
+    if selected_chunk is None:
+        ordinal_patterns = (
+            (
+                r"\b(?:first|1st)\s+(?:embedded\s+)?(?:image|photo|picture)\b"
+                r"|\bimage\s*#?\s*1\b|\bimage1\b",
+                0,
+            ),
+            (
+                r"\b(?:second|2nd)\s+(?:embedded\s+)?(?:image|photo|picture)\b"
+                r"|\bimage\s*#?\s*2\b|\bimage2\b",
+                1,
+            ),
+            (
+                r"\b(?:third|3rd)\s+(?:embedded\s+)?(?:image|photo|picture)\b"
+                r"|\bimage\s*#?\s*3\b|\bimage3\b",
+                2,
+            ),
+        )
+        for pattern, position in ordinal_patterns:
+            if re.search(pattern, query, flags=re.IGNORECASE):
+                if position < len(image_chunks):
+                    selected_chunk = image_chunks[position]
+                break
+
+    if selected_chunk is not None:
+        selected_chunks = [selected_chunk]
+    else:
+        selected_chunks = image_chunks
+    heading = (
+        "Extracted OCR text and visual description from the PDF image(s):\n\n"
+    )
+    return heading + "\n\n".join(chunk.text for chunk in selected_chunks)
 
 
 def _directory_pdf_paths() -> list[Path]:
-    candidates = [ROOT_DIRECTORY_PDF, EXISTING_DIRECTORY_PDF]
-    if DOCS_DIR.is_dir():
-        candidates.extend(
-            path
-            for path in DOCS_DIR.rglob("*")
-            if path.is_file() and path.suffix.casefold() == ".pdf"
-        )
-    paths: list[Path] = []
-    seen: set[Path] = set()
-    for path in sorted(candidates, key=lambda item: str(item).casefold()):
-        resolved = path.resolve()
-        if path.is_file() and resolved not in seen:
-            paths.append(path)
-            seen.add(resolved)
-    return paths
+    return [
+        path
+        for path in _source_paths()
+        if path.suffix.casefold() == ".pdf"
+    ]
 
 
 def _extract_table_records(path: Path) -> list[DirectoryRecord]:
     """Extract rows from PDF tables with the expected student-directory columns."""
     records: list[DirectoryRecord] = []
-    source_file = str(path.relative_to(ROOT_DIR))
+    source_file = _relative_source(path)
     for page in PdfReader(path).pages:
         rows: dict[float, list[tuple[float, str]]] = {}
 
@@ -275,206 +829,17 @@ def answer_directory_record_query(query: str) -> str | None:
     return f"{heading}\n{chr(10).join(details)}\nSource: {sources}"
 
 
-def _split_into_chunks(text: str) -> list[str]:
-    """Split text into whitespace-cleaned, overlapping character chunks."""
-    normalized = " ".join(text.split())
-    if not normalized:
-        return []
-
-    chunks: list[str] = []
-    start = 0
-    while start < len(normalized):
-        end = min(start + CHUNK_SIZE, len(normalized))
-        if end < len(normalized):
-            boundary = normalized.rfind(" ", start, end)
-            if boundary > start:
-                end = boundary
-        chunk = normalized[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-        if end >= len(normalized):
-            break
-        start = max(start + 1, end - CHUNK_OVERLAP)
-    return chunks
-
-
-def _make_chunks(
-    documents: list[tuple[str, str, str]],
-) -> tuple[list[str], list[str], list[str]]:
-    chunks: list[str] = []
-    source_files: list[str] = []
-    page_or_chunks: list[str] = []
-    for source_file, page_label, text in documents:
-        for chunk_number, chunk in enumerate(_split_into_chunks(text), start=1):
-            chunks.append(chunk)
-            source_files.append(source_file)
-            if page_label == "text":
-                page_or_chunks.append(f"chunk {chunk_number}")
-            else:
-                page_or_chunks.append(f"{page_label}, chunk {chunk_number}")
-    return chunks, source_files, page_or_chunks
-
-
-def _fingerprint(
-    documents: list[tuple[str, str, str]],
-    chunks: list[str],
-) -> str:
-    """Invalidate the cache when source content, chunking, or model changes."""
-    digest = hashlib.sha256()
-    digest.update(EMBED_MODEL.encode("utf-8"))
-    digest.update(f"{CHUNK_SIZE}:{CHUNK_OVERLAP}".encode("ascii"))
-    source_bytes: dict[str, bytes] = {}
-    for source_file, page_label, text in documents:
-        for value in (source_file, page_label, text):
-            digest.update(value.encode("utf-8"))
-            digest.update(b"\0")
-        if source_file not in source_bytes:
-            source_bytes[source_file] = (ROOT_DIR / source_file).read_bytes()
-        digest.update(source_bytes[source_file])
-        digest.update(b"\0")
-    for chunk in chunks:
-        digest.update(chunk.encode("utf-8"))
-        digest.update(b"\0")
-    return digest.hexdigest()
-
-
-def _load_cached_index(
-    fingerprint: str,
-    chunks: list[str],
-    source_files: list[str],
-    page_or_chunks: list[str],
-) -> VectorIndex | None:
-    """Load a compatible local index, or ignore an invalid/stale cache."""
-    if not CACHE_PATH.is_file():
-        return None
-    try:
-        with np.load(CACHE_PATH, allow_pickle=False) as cache:
-            cached_fingerprint = str(cache["fingerprint"].item())
-            cached_chunks = cache["chunks"].tolist()
-            cached_sources = cache["source_file"].tolist()
-            cached_pages = cache["page_or_chunk"].tolist()
-            embeddings = np.asarray(cache["embeddings"], dtype=np.float32)
-    except (OSError, ValueError, KeyError) as exc:
-        warnings.warn(f"Ignoring unreadable vector index cache: {exc}", RuntimeWarning)
-        return None
-
-    if (
-        cached_fingerprint != fingerprint
-        or cached_chunks != chunks
-        or cached_sources != source_files
-        or cached_pages != page_or_chunks
-        or embeddings.ndim != 2
-        or embeddings.shape[0] != len(chunks)
-    ):
-        return None
-    return VectorIndex(chunks, source_files, page_or_chunks, embeddings)
-
-
-def _embed(text: str) -> np.ndarray:
-    result = ollama.embeddings(model=EMBED_MODEL, prompt=text)
-    vector = result.get("embedding")
-    if not isinstance(vector, list) or not vector:
-        raise RuntimeError("Ollama returned an empty or invalid embedding.")
-    return np.asarray(vector, dtype=np.float32)
-
-
-def _build_index(
-    fingerprint: str,
-    chunks: list[str],
-    source_files: list[str],
-    page_or_chunks: list[str],
-) -> VectorIndex:
-    """Compute chunk embeddings and persist the full index in one compressed file."""
-    vectors = [_embed(chunk) for chunk in chunks]
-    if any(
-        vector.ndim != 1 or vector.size != vectors[0].size
-        for vector in vectors
-    ):
-        raise RuntimeError("Ollama returned embeddings with inconsistent dimensions.")
-    embeddings = np.stack(vectors).astype(np.float32, copy=False)
-
-    np.savez_compressed(
-        CACHE_PATH,
-        fingerprint=np.asarray(fingerprint),
-        chunks=np.asarray(chunks, dtype=np.str_),
-        source_file=np.asarray(source_files, dtype=np.str_),
-        page_or_chunk=np.asarray(page_or_chunks, dtype=np.str_),
-        embeddings=embeddings,
-    )
-    return VectorIndex(chunks, source_files, page_or_chunks, embeddings)
-
-
-def _get_index(rebuild_index: bool = False) -> VectorIndex | None:
-    documents = _read_sources()
-    chunks, source_files, page_or_chunks = _make_chunks(documents)
-    if not chunks:
-        return None
-
-    fingerprint = _fingerprint(documents, chunks)
-    if not rebuild_index:
-        cached_index = _load_cached_index(
-            fingerprint,
-            chunks,
-            source_files,
-            page_or_chunks,
-        )
-        if cached_index is not None:
-            return cached_index
-    return _build_index(fingerprint, chunks, source_files, page_or_chunks)
-
-
-def rebuild_directory_vector_index() -> str:
-    """Force an embedding refresh and report the resulting passage count."""
-    index = _get_index(rebuild_index=True)
-    if index is None:
-        return "No supported PDF or TXT documents were found to index."
-    return f"Vector index rebuilt with {len(index.chunks)} passages."
-
-
-def _search(query: str, top_k: int, rebuild_index: bool) -> str:
-    if not query.strip():
-        return "Please provide a question to search."
-    if top_k < 1:
-        raise ValueError("top_k must be at least 1.")
-
-    vector_index = _get_index(rebuild_index=rebuild_index)
-    if vector_index is None:
-        return "No campus or directory documents are available to search."
-
-    query_vector = _embed(query)
-    if query_vector.ndim != 1 or query_vector.size != vector_index.embeddings.shape[1]:
-        raise RuntimeError("Ollama returned a query embedding with an unexpected shape.")
-
-    denominators = (
-        np.linalg.norm(vector_index.embeddings, axis=1) * np.linalg.norm(query_vector)
-    )
-    similarities = np.divide(
-        vector_index.embeddings @ query_vector,
-        denominators,
-        out=np.zeros(len(vector_index.chunks), dtype=np.float32),
-        where=denominators != 0,
-    )
-    best_indices = np.argsort(similarities)[::-1][:top_k]
-    return "\n\n".join(
-        (
-            f"[{position}. Score: {similarities[chunk_index]:.3f} | "
-            f"Source: {vector_index.source_files[chunk_index]} | "
-            f"Page/Chunk: {vector_index.page_or_chunks[chunk_index]}]\n"
-            f"{vector_index.chunks[chunk_index]}"
-        )
-        for position, chunk_index in enumerate(best_indices, start=1)
-    )
-
-
 def search_directory_vectors(
     query: str,
     top_k: int = 4,
     rebuild_index: bool = False,
 ) -> str:
-    """Return the most relevant directory and campus passages with provenance."""
-    return _search(query, top_k, rebuild_index)
+    """Backward-compatible alias for multimodal document search."""
+    if rebuild_index:
+        build_or_load_index(force_rebuild=True)
+    return search_multimodal_docs(query, top_k)
 
 
 def search_campus_docs(query: str, top_k: int = 3) -> str:
-    """Retrieve relevant passages from the locally indexed campus documents."""
-    return _search(query, top_k, rebuild_index=False)
+    """Backward-compatible campus-document search alias."""
+    return search_multimodal_docs(query, top_k)
