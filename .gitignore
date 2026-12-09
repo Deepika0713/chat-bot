@@ -3,6 +3,10 @@ __pycache__/
 .cache/
 vector_store_cache.npz
 multimodal_vector_cache.npz
+incremental_rag_store.json
+incremental_rag_vectors.npz
+incremental_rag_store.lock
+uploaded_docs/
 
 .venv/
 venv/

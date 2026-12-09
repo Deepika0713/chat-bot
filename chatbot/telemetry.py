@@ -14,6 +14,7 @@ BACKEND_STACK = {
         "nomic-embed-text (Ollama + NumPy cosine similarity)"
     ),
     "Embedded Image OCR": "RapidOCR (ONNX Runtime, local CPU)",
+    "MCP Tool Gateway": "FastMCP Gateway (stdio, mounted rag and api servers)",
     "Student Producer API": "FastAPI @ http://127.0.0.1:8000",
 }
 
@@ -96,7 +97,8 @@ class TurnTelemetry:
             float(source.get("share_pct", 0.0))
             for source in self.sources
             if (
-                source.get("kind") in {"RAG-TEXT", "RAG-IMAGE"}
+                source.get("kind")
+                in {"RAG-TEXT", "RAG-IMAGE", "RAG-TABLE", "RAG-CHART"}
                 and source.get("share_pct") is not None
             )
         ]
@@ -176,7 +178,8 @@ class TurnTelemetry:
             else "Total tokens"
         )
         has_rag_results = any(
-            source.get("kind") in {"RAG-TEXT", "RAG-IMAGE"}
+            source.get("kind")
+            in {"RAG-TEXT", "RAG-IMAGE", "RAG-TABLE", "RAG-CHART"}
             for source in self.sources
         )
         average_similarity = (

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "campus-fastmcp-gateway": {
+      "command": "python",
+      "args": ["mcp_gateway.py"]
+    }
+  }
+}

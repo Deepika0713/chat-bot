@@ -6,7 +6,12 @@ requests
 gradio
 numpy
 pypdf
+pdfplumber
+python-docx
+openpyxl
+pandas
 pillow
 rapidocr-onnxruntime
+fastmcp
 # Optional fallback when RapidOCR is unavailable:
 # easyocr
