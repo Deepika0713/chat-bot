@@ -1322,7 +1322,7 @@ def build_interface() -> gr.Blocks:
                     )
                     with gr.Row():
                         rebuild_button = gr.Button(
-                            "Sync RAG Index (Incremental)",
+                            "Sync New/Changed Files (Incremental)",
                             variant="primary",
                         )
                         full_sync_button = gr.Button("Force Full Re-Embed All")

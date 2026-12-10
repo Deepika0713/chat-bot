@@ -71,7 +71,7 @@ def sync_rag_files(force_full_rebuild: bool = False) -> str:
 
 @rag_mcp.resource("rag://index/stats")
 def get_index_stats() -> str:
-    """Return live RAG index counts, cached source files, and embedding model."""
+    """Return live Chroma counts, file hashes, delta stats, and embedding model."""
     return _json_text(_get_index_stats())
 
 

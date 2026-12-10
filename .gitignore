@@ -6,6 +6,7 @@ multimodal_vector_cache.npz
 incremental_rag_store.json
 incremental_rag_vectors.npz
 incremental_rag_store.lock
+chroma_db/
 uploaded_docs/
 
 .venv/

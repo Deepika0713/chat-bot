@@ -2,6 +2,7 @@
 fastapi
 uvicorn
 ollama
+chromadb
 requests
 gradio
 numpy

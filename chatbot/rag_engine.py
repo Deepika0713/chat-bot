@@ -10,7 +10,6 @@ import json
 import os
 import re
 import threading
-import uuid
 import warnings
 import zipfile
 from contextlib import contextmanager
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 from xml.etree import ElementTree
 
+import chromadb
 import numpy as np
 import ollama
 import pdfplumber
@@ -37,8 +37,10 @@ DOCS_DIR = ROOT_DIR / "docs"
 CHATBOT_DIR = Path(__file__).resolve().parent
 HANDBOOK_PATH = ROOT_DIR / "knowledge" / "campus_handbook.txt"
 UPLOADED_DIR = ROOT_DIR / "uploaded_docs"
-MANIFEST_PATH = ROOT_DIR / "incremental_rag_store.json"
-VECTOR_STORE_PATH = ROOT_DIR / "incremental_rag_vectors.npz"
+CHROMA_STORAGE_PATH = "./chroma_db"
+CHROMA_COLLECTION_NAME = "campus_multimodal_rag"
+MANIFEST_COLLECTION_NAME = "file_manifest"
+SYNC_STATE_ID = "__last_sync__"
 
 EMBED_MODEL = "nomic-embed-text"
 CHUNK_SIZE = 500
@@ -62,6 +64,16 @@ SUPPORTED_EXTENSIONS = {
 _OCR_ENGINE: Any | None = None
 _OCR_ENGINE_NAME = "not used"
 _INDEX_LOCK = threading.RLock()
+client = chromadb.PersistentClient(path=CHROMA_STORAGE_PATH)
+collection = client.get_or_create_collection(
+    name=CHROMA_COLLECTION_NAME,
+    metadata={"hnsw:space": "cosine"},
+    embedding_function=None,
+)
+file_manifest = client.get_or_create_collection(
+    name=MANIFEST_COLLECTION_NAME,
+    embedding_function=None,
+)
 
 
 @dataclass(frozen=True)
@@ -741,122 +753,82 @@ def _embed(text: str) -> np.ndarray:
     return np.asarray(vector, dtype=np.float32)
 
 
-def _chunk_id(file_path: str, position: int, chunk: IndexChunk) -> str:
-    value = "\0".join(
-        (file_path, str(position), chunk.page_number, chunk.content_type, chunk.text)
+def _absolute_source(path: Path) -> str:
+    return os.path.normpath(os.path.abspath(os.fspath(path)))
+
+
+def _chunk_id(file_path: str, file_hash: str, position: int) -> str:
+    path_hash = hashlib.sha256(file_path.encode("utf-8")).hexdigest()
+    return f"{path_hash}_{file_hash}_{position}"
+
+
+def _manifest_records() -> dict[str, dict[str, Any]]:
+    stored = file_manifest.get(
+        where={"record_type": "file"},
+        include=["metadatas"],
     )
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
-def _empty_manifest() -> dict[str, Any]:
+    ids = stored.get("ids", [])
+    metadatas = stored.get("metadatas") or []
     return {
-        "format_version": 1,
-        "embedding_model": EMBED_MODEL,
-        "files": {},
-        "last_embeddings_computed": 0,
-        "last_sync_report": {},
+        file_path: {**metadata, "file_path": file_path}
+        for file_path, metadata in zip(ids, metadatas)
+        if metadata is not None
     }
 
 
-def _load_incremental_store() -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-    manifest_exists = MANIFEST_PATH.is_file()
-    vectors_exist = VECTOR_STORE_PATH.is_file()
-    if not manifest_exists and not vectors_exist:
-        return _empty_manifest(), {}
-    if manifest_exists != vectors_exist:
-        raise RuntimeError(
-            "The incremental RAG manifest and vector store are out of sync. "
-            "Restore both files or remove both before rebuilding."
-        )
-    try:
-        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-        with np.load(VECTOR_STORE_PATH, allow_pickle=False) as store:
-            vector_ids = store["chunk_ids"].astype(str).tolist()
-            vectors = np.asarray(store["embeddings"], dtype=np.float32)
-            store_id = str(store["store_id"].item())
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Could not load incremental RAG store: {exc}") from exc
-
-    if (
-        not isinstance(manifest, dict)
-        or manifest.get("format_version") != 1
-        or manifest.get("store_id") != store_id
-        or vectors.ndim != 2
-        or len(vector_ids) != vectors.shape[0]
-        or len(vector_ids) != len(set(vector_ids))
-    ):
-        raise RuntimeError("The incremental RAG manifest/vector store is invalid.")
-
-    records = manifest.get("files")
-    if not isinstance(records, dict):
-        raise RuntimeError("The incremental RAG manifest has no valid file list.")
-    expected_ids = []
-    for file_path, record in records.items():
-        if not isinstance(record, dict) or record.get("file_path") != file_path:
-            raise RuntimeError(f"Invalid manifest metadata for {file_path}.")
-        chunks = record.get("chunks")
-        chunk_ids = record.get("chunk_ids")
-        if not isinstance(chunks, list) or not isinstance(chunk_ids, list):
-            raise RuntimeError(f"Invalid chunk metadata for {file_path}.")
-        if len(chunks) != len(chunk_ids):
-            raise RuntimeError(f"Chunk IDs do not match file chunks for {file_path}.")
-        expected_ids.extend(chunk_ids)
-    if len(expected_ids) != len(set(expected_ids)) or set(expected_ids) != set(vector_ids):
-        raise RuntimeError("Chunk IDs do not match the persisted vector store.")
-    return manifest, {
-        chunk_id: vectors[position]
-        for position, chunk_id in enumerate(vector_ids)
+def _last_sync_state() -> dict[str, Any]:
+    stored = file_manifest.get(ids=[SYNC_STATE_ID], include=["metadatas"])
+    metadatas = stored.get("metadatas") or []
+    if not metadatas or metadatas[0] is None:
+        return {}
+    metadata = metadatas[0]
+    report_json = metadata.get("last_sync_report")
+    report = json.loads(report_json) if isinstance(report_json, str) else {}
+    return {
+        "last_embeddings_computed": int(
+            metadata.get("last_embeddings_computed", 0)
+        ),
+        "last_sync_report": report,
     }
 
 
-def _save_incremental_store(
-    manifest: dict[str, Any],
-    vector_map: dict[str, np.ndarray],
-) -> None:
-    MANIFEST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    VECTOR_STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    store_id = uuid.uuid4().hex
-    manifest["store_id"] = store_id
-    ordered_ids = [
-        chunk_id
-        for record in manifest["files"].values()
-        for chunk_id in record["chunk_ids"]
-    ]
-    vectors = [vector_map[chunk_id] for chunk_id in ordered_ids]
-    if vectors:
-        dimensions = {vector.shape for vector in vectors}
-        if len(dimensions) != 1 or len(next(iter(dimensions))) != 1:
-            raise RuntimeError("The vector store contains inconsistent embedding sizes.")
-        matrix = np.stack(vectors).astype(np.float32, copy=False)
-    else:
-        matrix = np.empty((0, 0), dtype=np.float32)
+def _save_file_manifest(file_path: str, record: dict[str, Any]) -> None:
+    metadata = {
+        "record_type": "file",
+        "file_path": file_path,
+        "filename": str(record["filename"]),
+        "file_type": str(record["file_type"]),
+        "sha256": str(record["sha256"]),
+        "indexed_at": str(record["indexed_at"]),
+        "chunk_count": int(record["chunk_count"]),
+        "skipped_images": int(record["skipped_images"]),
+        "ocr_engine": str(record["ocr_engine"]),
+    }
+    file_manifest.upsert(
+        ids=[file_path],
+        embeddings=[[0.0]],
+        documents=[file_path],
+        metadatas=[metadata],
+    )
 
-    manifest_tmp = MANIFEST_PATH.with_name(f"{MANIFEST_PATH.name}.tmp")
-    vectors_tmp = VECTOR_STORE_PATH.with_name(f"{VECTOR_STORE_PATH.name}.tmp")
-    try:
-        with vectors_tmp.open("wb") as file:
-            np.savez_compressed(
-                file,
-                store_id=np.asarray(store_id),
-                chunk_ids=np.asarray(ordered_ids, dtype=np.str_),
-                embeddings=matrix,
-            )
-        manifest_tmp.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        vectors_tmp.replace(VECTOR_STORE_PATH)
-        manifest_tmp.replace(MANIFEST_PATH)
-    finally:
-        if vectors_tmp.exists():
-            vectors_tmp.unlink()
-        if manifest_tmp.exists():
-            manifest_tmp.unlink()
+
+def _save_sync_state(report: dict[str, Any]) -> None:
+    state = {
+        "record_type": "sync_state",
+        "last_embeddings_computed": int(report["embeddings_computed_count"]),
+        "last_sync_report": json.dumps(report, ensure_ascii=False),
+    }
+    file_manifest.upsert(
+        ids=[SYNC_STATE_ID],
+        embeddings=[[0.0]],
+        documents=["Last RAG file sync report"],
+        metadatas=[state],
+    )
 
 
 @contextmanager
 def _process_index_lock():
-    lock_path = MANIFEST_PATH.with_suffix(".lock")
+    lock_path = Path(CHROMA_STORAGE_PATH) / "index.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as lock_file:
         if os.name == "nt":
@@ -883,52 +855,72 @@ def _process_index_lock():
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def _index_from_store(
-    manifest: dict[str, Any],
-    vector_map: dict[str, np.ndarray],
-) -> VectorIndex:
-    records = manifest["files"]
-    chunks: list[IndexChunk] = []
-    vectors: list[np.ndarray] = []
-    file_paths = []
-    file_hashes = []
-    engines: list[str] = []
-    skipped_images = 0
-    for file_path, record in records.items():
-        file_paths.append(file_path)
-        file_hashes.append(record["sha256"])
-        skipped_images += int(record.get("skipped_images", 0))
-        engine = record.get("ocr_engine", "not used")
-        if engine != "not used" and engine not in engines:
-            engines.append(engine)
-        for chunk_record in record["chunks"]:
-            chunk_id = chunk_record["chunk_id"]
-            chunks.append(
-                IndexChunk(
-                    text=chunk_record["text"],
-                    source_file=file_path,
-                    page_number=chunk_record["page_number"],
-                    content_type=chunk_record["content_type"],
-                    chunk_id=chunk_id,
-                )
-            )
-            vectors.append(vector_map[chunk_id])
+def _content_type(kind: str) -> str:
+    return {
+        "RAG-IMAGE": "IMAGE",
+        "RAG-CHART": "CHART",
+        "RAG-TABLE": "TABLE",
+    }.get(kind, "TEXT")
 
-    if vectors:
-        embeddings = np.stack(vectors).astype(np.float32, copy=False)
-    else:
-        embeddings = np.empty((0, 0), dtype=np.float32)
+
+def _index_from_collection() -> VectorIndex:
+    stored = collection.get(
+        include=["documents", "metadatas", "embeddings"],
+    )
+    ids = stored.get("ids", [])
+    documents = stored.get("documents") or []
+    metadatas = stored.get("metadatas") or []
+    raw_embeddings = stored.get("embeddings")
+    chunks: list[IndexChunk] = []
+    for position, metadata in enumerate(metadatas):
+        if metadata is None:
+            continue
+        chunks.append(
+            IndexChunk(
+                text=str(documents[position] or ""),
+                source_file=str(metadata.get("source_label", metadata["source_file"])),
+                page_number=str(metadata.get("page_or_section", "")),
+                content_type=_content_type(str(metadata.get("kind", "RAG-TEXT"))),
+                chunk_id=ids[position],
+            )
+        )
+    embeddings = (
+        np.asarray(raw_embeddings, dtype=np.float32)
+        if raw_embeddings is not None and len(raw_embeddings)
+        else np.empty((0, 0), dtype=np.float32)
+    )
+    manifest = _manifest_records()
+    state = _last_sync_state()
+    file_records: list[dict[str, Any]] = []
+    for file_path, record in manifest.items():
+        file_chunks = collection.get(
+            where={"source_path": file_path},
+            include=[],
+        )
+        file_records.append(
+            {
+                **record,
+                "chunk_ids": file_chunks.get("ids", []),
+            }
+        )
+    engines = list(
+        dict.fromkeys(
+            record["ocr_engine"]
+            for record in manifest.values()
+            if record.get("ocr_engine") != "not used"
+        )
+    )
     return VectorIndex(
         chunks=chunks,
         embeddings=embeddings,
-        file_paths=file_paths,
-        file_hashes=file_hashes,
-        skipped_images=skipped_images,
-        ocr_engine=", ".join(engines) or "not used",
-        file_records=list(records.values()),
-        last_embeddings_computed=int(
-            manifest.get("last_embeddings_computed", 0)
+        file_paths=list(manifest),
+        file_hashes=[record["sha256"] for record in manifest.values()],
+        skipped_images=sum(
+            int(record.get("skipped_images", 0)) for record in manifest.values()
         ),
+        ocr_engine=", ".join(engines) or "not used",
+        file_records=file_records,
+        last_embeddings_computed=state.get("last_embeddings_computed", 0),
     )
 
 
@@ -939,13 +931,10 @@ def _sync_and_load(
     with _INDEX_LOCK, _process_index_lock():
         sources = _source_files()
         source_by_path = {
-            _relative_source(path): (path, content, digest)
+            _absolute_source(path): (path, content, digest)
             for path, content, digest in sources
         }
-        manifest, previous_vectors = _load_incremental_store()
-        previous_files = manifest["files"]
-        next_files: dict[str, dict[str, Any]] = {}
-        next_vectors: dict[str, np.ndarray] = {}
+        previous_files = _manifest_records()
         newly_embedded: list[str] = []
         reembedded_modified: list[str] = []
         skipped_unchanged: list[str] = []
@@ -962,50 +951,65 @@ def _sync_and_load(
             if unchanged:
                 record = previous
                 skipped_unchanged.append(file_path)
-                for chunk_id in record["chunk_ids"]:
-                    next_vectors[chunk_id] = previous_vectors[chunk_id]
                 status = "skipped unchanged"
             else:
                 extracted, skipped_images, used_ocr = _extract_file_chunks(
                     path,
                     content,
                 )
-                chunk_records = []
-                file_vectors = []
+                chunk_ids: list[str] = []
+                vectors: list[list[float]] = []
+                metadatas: list[dict[str, Any]] = []
+                documents: list[str] = []
+                kind_by_content_type = {
+                    "IMAGE": "RAG-IMAGE",
+                    "CHART": "RAG-CHART",
+                    "TABLE": "RAG-TABLE",
+                }
                 for position, chunk in enumerate(extracted, start=1):
-                    chunk_id = _chunk_id(file_path, position, chunk)
                     vector = _embed(chunk.text)
-                    file_vectors.append(vector)
-                    chunk_records.append(
+                    chunk_ids.append(_chunk_id(file_path, digest, position))
+                    vectors.append(vector.astype(float).tolist())
+                    documents.append(chunk.text)
+                    metadatas.append(
                         {
-                            "chunk_id": chunk_id,
-                            "text": chunk.text,
-                            "page_number": chunk.page_number,
-                            "content_type": chunk.content_type,
+                            "source_file": path.name,
+                            "source_label": _relative_source(path),
+                            "source_path": file_path,
+                            "file_type": path.suffix.casefold(),
+                            "page_or_section": chunk.page_number,
+                            "kind": kind_by_content_type.get(
+                                chunk.content_type,
+                                "RAG-TEXT",
+                            ),
+                            "sha256": digest,
                         }
                     )
-                if file_vectors:
-                    dimensions = {vector.shape for vector in file_vectors}
-                    if len(dimensions) != 1:
-                        raise RuntimeError(
-                            f"Ollama returned inconsistent embeddings for {file_path}."
-                        )
-                for chunk_record, vector in zip(chunk_records, file_vectors):
-                    next_vectors[chunk_record["chunk_id"]] = vector
-                embeddings_computed += len(file_vectors)
-                indexed_at = datetime.now(timezone.utc).isoformat()
+
+                if vectors and len({len(vector) for vector in vectors}) != 1:
+                    raise RuntimeError(
+                        f"Ollama returned inconsistent embeddings for {file_path}."
+                    )
+
+                collection.delete(where={"source_path": file_path})
+                if chunk_ids:
+                    collection.upsert(
+                        ids=chunk_ids,
+                        embeddings=vectors,
+                        documents=documents,
+                        metadatas=metadatas,
+                    )
                 record = {
-                    "file_path": file_path,
                     "filename": path.name,
                     "file_type": path.suffix.casefold(),
                     "sha256": digest,
-                    "indexed_at": indexed_at,
-                    "chunk_ids": [item["chunk_id"] for item in chunk_records],
-                    "chunks": chunk_records,
-                    "chunk_count": len(chunk_records),
+                    "indexed_at": datetime.now(timezone.utc).isoformat(),
+                    "chunk_count": len(chunk_ids),
                     "skipped_images": skipped_images,
                     "ocr_engine": _OCR_ENGINE_NAME if used_ocr else "not used",
                 }
+                _save_file_manifest(file_path, record)
+                embeddings_computed += len(chunk_ids)
                 if previous is None:
                     newly_embedded.append(file_path)
                     status = "embedded new"
@@ -1016,13 +1020,13 @@ def _sync_and_load(
                         if force_full_rebuild
                         else "re-embedded modified"
                     )
-            next_files[file_path] = record
+
             statuses.append(
                 {
                     "file_path": file_path,
                     "filename": record["filename"],
                     "status": status,
-                    "chunk_count": record["chunk_count"],
+                    "chunk_count": int(record["chunk_count"]),
                     "sha256": record["sha256"],
                 }
             )
@@ -1030,12 +1034,14 @@ def _sync_and_load(
         deleted_paths = sorted(set(previous_files) - set(source_by_path))
         for file_path in deleted_paths:
             record = previous_files[file_path]
+            collection.delete(where={"source_path": file_path})
+            file_manifest.delete(ids=[file_path])
             statuses.append(
                 {
                     "file_path": file_path,
                     "filename": record.get("filename", Path(file_path).name),
                     "status": "removed deleted",
-                    "chunk_count": record.get("chunk_count", 0),
+                    "chunk_count": int(record.get("chunk_count", 0)),
                     "sha256": record.get("sha256", ""),
                 }
             )
@@ -1050,25 +1056,14 @@ def _sync_and_load(
             "force_full_rebuild": force_full_rebuild,
             "synced_at": datetime.now(timezone.utc).isoformat(),
         }
-
         files_changed = bool(
             newly_embedded or reembedded_modified or deleted_paths
         )
-        if (
-            files_changed
-            or force_full_rebuild
-            or persist_noop_report
-            or not MANIFEST_PATH.exists()
-        ):
-            manifest["files"] = next_files
-            manifest["embedding_model"] = EMBED_MODEL
-            manifest["last_embeddings_computed"] = embeddings_computed
-            manifest["last_sync_report"] = report
-            _save_incremental_store(manifest, next_vectors)
-        else:
-            manifest["files"] = next_files
+        state = _last_sync_state()
+        if files_changed or force_full_rebuild or persist_noop_report or not state:
+            _save_sync_state(report)
 
-        return _index_from_store(manifest, next_vectors), report
+        return _index_from_collection(), report
 
 
 def sync_and_index_files(force_full_rebuild: bool = False) -> dict[str, Any]:
@@ -1093,34 +1088,50 @@ def build_or_load_index(force_rebuild: bool = False) -> str:
 
 
 def get_index_stats() -> dict[str, Any]:
-    """Return live counts, per-file hashes/chunks, and the last embedding count."""
-    index, _ = _get_or_build_index()
+    """Return live Chroma counts, per-file hashes, and the last delta report."""
+    _get_or_build_index()
+    stored = collection.get(include=["metadatas"])
+    metadatas = stored.get("metadatas") or []
+    kind_counts: dict[str, int] = {}
+    for metadata in metadatas:
+        if metadata is not None:
+            kind = str(metadata.get("kind", "unknown"))
+            kind_counts[kind] = kind_counts.get(kind, 0) + 1
+    manifest = _manifest_records()
+    state = _last_sync_state()
+    chunk_ids_by_path: dict[str, list[str]] = {}
+    for file_path in manifest:
+        result = collection.get(
+            where={"source_path": file_path},
+            include=[],
+        )
+        chunk_ids_by_path[file_path] = result.get("ids", [])
+    files = [
+        {
+            "file_path": file_path,
+            "filename": record["filename"],
+            "file_type": record["file_type"],
+            "sha256": record["sha256"],
+            "indexed_at": record["indexed_at"],
+            "chunk_count": int(record["chunk_count"]),
+            "chunk_ids": chunk_ids_by_path[file_path],
+        }
+        for file_path, record in manifest.items()
+    ]
     return {
-        "total_indexed_text_chunks": sum(
-            chunk.content_type in {"TEXT", "TABLE"}
-            for chunk in index.chunks
-        ),
-        "embedded_image_chunks": sum(
-            chunk.content_type in {"IMAGE", "CHART"}
-            for chunk in index.chunks
-        ),
-        "cached_files": index.file_paths,
-        "cached_file_count": len(index.file_paths),
-        "files": [
-            {
-                "file_path": record["file_path"],
-                "filename": record["filename"],
-                "file_type": record["file_type"],
-                "sha256": record["sha256"],
-                "indexed_at": record["indexed_at"],
-                "chunk_count": record["chunk_count"],
-                "chunk_ids": record["chunk_ids"],
-            }
-            for record in (index.file_records or [])
-        ],
-        "last_embeddings_computed": index.last_embeddings_computed,
-        "manifest_file": MANIFEST_PATH.name,
-        "vector_store_file": VECTOR_STORE_PATH.name,
+        "total_chunks": collection.count(),
+        "total_indexed_text_chunks": kind_counts.get("RAG-TEXT", 0)
+        + kind_counts.get("RAG-TABLE", 0),
+        "embedded_image_chunks": kind_counts.get("RAG-IMAGE", 0)
+        + kind_counts.get("RAG-CHART", 0),
+        "chunks_by_kind": kind_counts,
+        "cached_files": list(manifest),
+        "cached_file_count": len(manifest),
+        "files": files,
+        "last_embeddings_computed": state.get("last_embeddings_computed", 0),
+        "last_delta_sync_stats": state.get("last_sync_report", {}),
+        "storage_path": CHROMA_STORAGE_PATH,
+        "collection_name": CHROMA_COLLECTION_NAME,
         "embedding_model": EMBED_MODEL,
     }
 
@@ -1147,8 +1158,9 @@ def search_multimodal_docs_with_meta(
     if top_k < 1:
         raise ValueError("top_k must be at least 1.")
 
-    index, _ = _get_or_build_index()
-    if not index.chunks:
+    _get_or_build_index()
+    total_count = collection.count()
+    if not total_count:
         return {
             "formatted_text": (
                 "No selectable text or supported embedded images were found to search."
@@ -1161,68 +1173,64 @@ def search_multimodal_docs_with_meta(
         }
 
     query_vector = _embed(query)
-    if query_vector.ndim != 1 or query_vector.size != index.embeddings.shape[1]:
-        raise RuntimeError("Ollama returned a query embedding with an unexpected shape.")
-
-    denominators = (
-        np.linalg.norm(index.embeddings, axis=1) * np.linalg.norm(query_vector)
+    result = collection.query(
+        query_embeddings=[query_vector.astype(float).tolist()],
+        n_results=min(top_k, total_count),
+        include=["documents", "metadatas", "distances"],
     )
-    similarities = np.divide(
-        index.embeddings @ query_vector,
-        denominators,
-        out=np.zeros(len(index.chunks), dtype=np.float32),
-        where=denominators != 0,
-    )
-    best_indices = np.argsort(similarities)[::-1][:top_k]
-    selected_scores = [
-        min(1.0, max(0.0, float(similarities[index])))
-        for index in best_indices
+    documents = (result.get("documents") or [[]])[0]
+    metadatas = (result.get("metadatas") or [[]])[0]
+    distances = (result.get("distances") or [[]])[0]
+    matches = [
+        (document, metadata, float(distance))
+        for document, metadata, distance in zip(documents, metadatas, distances)
+        if metadata is not None
     ]
-    total_score = sum(selected_scores)
+    similarities = [
+        max(0.0, min(1.0, 1.0 - distance))
+        for _, _, distance in matches
+    ]
+    total_similarity = sum(similarities)
     sources: list[dict[str, Any]] = []
     formatted_results: list[str] = []
-    for position, chunk_index in enumerate(best_indices, start=1):
-        chunk = index.chunks[chunk_index]
-        similarity = float(similarities[chunk_index])
-        score = min(1.0, max(0.0, similarity))
-        bounded_relevance = round(score * 100.0, 1)
-        share_pct = (
-            round(score / total_score * 100.0, 1)
-            if total_score
-            else 0.0
-        )
-        kind = {
-            "IMAGE": "RAG-IMAGE",
-            "CHART": "RAG-CHART",
-            "TABLE": "RAG-TABLE",
-        }.get(chunk.content_type, "RAG-TEXT")
-        sources.append(
-            {
-                "source": chunk.source_file,
-                "page": chunk.page_number,
-                "kind": kind,
-                "similarity": similarity,
-                "score": score,
-                "share_pct": share_pct,
-                "relevance_pct": round(bounded_relevance, 1),
-                "preview": chunk.text[:240],
-            }
-        )
+    for position, ((document, metadata, distance), similarity) in enumerate(
+        zip(matches, similarities),
+        start=1,
+    ):
+        source = str(metadata.get("source_label", metadata["source_file"]))
+        page = str(metadata.get("page_or_section", ""))
+        kind = str(metadata.get("kind", "RAG-TEXT"))
+        source_data = {
+            "source": source,
+            "page": page,
+            "kind": kind,
+            "similarity": similarity,
+            "score": similarity,
+            "share_pct": (
+                round(similarity / total_similarity * 100.0, 1)
+                if total_similarity
+                else 0.0
+            ),
+            "relevance_pct": round(similarity * 100.0, 1),
+            "preview": str(document)[:240],
+        }
+        sources.append(source_data)
         formatted_results.append(
             f"[{position}. Score: {similarity:.3f} | "
-            f"Source: {chunk.source_file} | Page: {chunk.page_number} | "
-            f"Type: {chunk.content_type}]\n{chunk.text}"
+            f"Source: {source} | Page: {page} | Type: {kind}]\n{document}"
         )
     relevance_values = [source["relevance_pct"] for source in sources]
     return {
         "formatted_text": "\n\n".join(formatted_results),
         "chunks_matched": len(sources),
-        "total_chunks": len(index.chunks),
+        "total_chunks": total_count,
         "sources": sources,
         "avg_relevance_pct": round(
             sum(relevance_values) / len(relevance_values),
             1,
-        ),
+        )
+        if relevance_values
+        else 0.0,
         "top_relevance_pct": round(max(relevance_values, default=0.0), 1),
     }
 

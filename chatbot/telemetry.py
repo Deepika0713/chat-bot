@@ -9,11 +9,12 @@ from typing import Any
 
 
 BACKEND_STACK = {
-    "Chat & Tool Router": "qwen3:1.7b (Ollama)",
-    "Embeddings & Vector Search": (
-        "nomic-embed-text (Ollama + NumPy cosine similarity)"
+    "Chat & Tool Router": "qwen3:1.7b (Ollama) via FastMCP",
+    "Vector DB & Metadata Store": (
+        "ChromaDB PersistentClient (./chroma_db, cosine)"
     ),
-    "Embedded Image OCR": "RapidOCR (ONNX Runtime, local CPU)",
+    "Embeddings": "nomic-embed-text (Ollama)",
+    "Embedded Image / Chart OCR": "RapidOCR (ONNX Runtime, local CPU)",
     "MCP Tool Gateway": "FastMCP Gateway (stdio, mounted rag and api servers)",
     "Student Producer API": "FastAPI @ http://127.0.0.1:8000",
 }

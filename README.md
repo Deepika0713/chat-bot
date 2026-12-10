@@ -22,7 +22,7 @@ student-record service.
   and SHA-256; the report also shows the number of embeddings computed.
 - **Local OCR:** RapidOCR runs on CPU; EasyOCR can be installed as an optional
   fallback. No Ollama vision model is used.
-- **Vector search:** `nomic-embed-text` generates embeddings and NumPy ranks
+- **Vector search:** `nomic-embed-text` generates embeddings and ChromaDB ranks
   results with cosine similarity.
 - **Student API tools:** look up FastAPI sample records, check roll numbers, and
   register students after required details and user confirmation are collected.
@@ -52,7 +52,7 @@ flowchart TD
     MCP -->|API tools and resource| API[FastAPI student service<br/>127.0.0.1:8000]
     FILES[PDFs, docs, chatbot files, uploads, campus handbook] --> INDEX[Text extraction and OCR]
     INDEX --> EMBED[nomic-embed-text embeddings]
-    EMBED --> CACHE[(incremental_rag_store.json + vectors.npz)]
+    EMBED --> CACHE[(ChromaDB PersistentClient)]
     CACHE --> RAG
     RAG -->|matched chunks and scores| CHAT
     TURN --> TELEMETRY[Turn telemetry<br/>chatbot/telemetry.py]
@@ -72,7 +72,7 @@ flowchart TD
    conversation to `qwen3:1.7b`. Tool results are returned to the model so it
    can compose the response. The tool loop is bounded to five iterations.
 3. PDF search embeds the query with `nomic-embed-text`, compares it to cached
-   vectors using NumPy cosine similarity, and returns the best-matching chunks
+   embeddings with ChromaDB cosine search, and returns the best-matching chunks
    with their document, page/section, content kind, relevance, and retrieval
    share.
 4. Student tools make HTTP requests to the local FastAPI service. The API's
@@ -101,15 +101,17 @@ spreadsheet sheets, and CSV rows are stored as structured tables with headers
 preserved across chunks. Images smaller than 80 by 80 pixels are skipped. OCR
 lines below 0.5 confidence are excluded.
 
-The `incremental_rag_store.json` manifest stores each file's type, hash,
-timestamp, chunk IDs, and chunk metadata; `incremental_rag_vectors.npz` stores
-the aligned embeddings. Each incremental sync hashes tracked files, skips
-unchanged sources without extraction or embedding calls, updates changed files,
-and removes vectors for deleted files.
+ChromaDB persists chunk text, embeddings, and primitive metadata in the
+`campus_multimodal_rag` collection under `./chroma_db`. The `file_manifest`
+collection stores file hashes, indexing metadata, and the last sync report.
+Each incremental sync hashes tracked files, skips unchanged sources without
+extraction or embedding calls, updates changed files, and removes vectors and
+manifest entries for deleted files. Existing JSON/NPZ cache files from older
+versions are no longer read or written.
 
 In the **RAG Index & File Sync** tab, upload multiple supported files to save
 them under `uploaded_docs/` and automatically run an incremental sync. Use
-**Sync RAG Index (Incremental)** to scan all tracked locations without
+**Sync New/Changed Files (Incremental)** to scan all tracked locations without
 re-uploading files, or **Force Full Re-Embed All** to recompute every embedding.
 The per-file table and summary report distinguish new, modified, unchanged, and
 deleted files and show the actual embedding count.
@@ -174,8 +176,7 @@ docs/                     Optional supplemental supported source files
 knowledge/
   campus_handbook.txt     Main campus reference
 legacy/                   Previous implementation; not used by the current app
-incremental_rag_store.json    Per-file manifest, chunk text, and sync report
-incremental_rag_vectors.npz   Embeddings aligned to manifest chunk IDs
+chroma_db/                 Persistent chunk/vector and file-manifest collections
 ```
 
 ## Install and run
@@ -231,31 +232,47 @@ $env:GRADIO_SERVER_PORT = "7861"
 python -m chatbot.app
 ```
 
-The first index build requires Ollama and `nomic-embed-text`. Subsequent syncs
-use SHA-256 hashes to skip unchanged files and embed only newly added or
-modified sources. Use **Force Full Re-Embed All** in the **RAG Index & File
-Sync** tab to recompute every file. The generated index and uploaded documents
-are excluded from Git by `.gitignore`.
+The first index build requires Ollama and `nomic-embed-text`. The ChromaDB
+collections are created in `./chroma_db` when the app is run from the project
+root. Subsequent syncs use SHA-256 hashes to skip unchanged files and embed only
+newly added or modified sources. Use **Force Full Re-Embed All** in the
+**RAG Index & File Sync** tab to recompute every file. The generated index and
+uploaded documents are excluded from Git by `.gitignore`.
 
-## Create and push a GitHub branch
+## Commit and push the current branch
 
-After making or reviewing your changes, run these commands from the project
-root in PowerShell. The new branch starts from your currently checked-out
-branch. Review the status before staging to ensure you include only the source
-files and reference documents you intend to publish:
+Run these commands from the project root in PowerShell. They commit and push
+the branch that is already checked out; they do not create or switch branches.
+Confirm the branch and review the worktree before staging:
 
 ```powershell
 git status --short
-git switch -c feature/rag-fastmcp-updates
-git status --short
-git add -A
-git status --short
-git commit -m "Document multimodal RAG and FastMCP features"
-git push -u origin feature/rag-fastmcp-updates
+git branch --show-current
+git diff --check
 ```
 
-If that branch name already exists locally, choose another name or switch to
-the existing branch with `git switch <branch-name>`. Before committing, confirm
-that `.venv/`, `.env`, `uploaded_docs/`, and generated index files are not
-staged. After the push, GitHub will show the branch and offer the option to
-open a pull request.
+Stage only the files you intend to publish, then review the staged changes:
+
+```powershell
+git add README.md .gitignore requirements.txt mcp_gateway.py chatbot/app.py chatbot/rag_engine.py chatbot/telemetry.py
+git diff --cached --check
+git diff --cached --stat
+git commit -m "Switch multimodal RAG storage to ChromaDB"
+```
+
+Push to the upstream of the current branch:
+
+```powershell
+git push
+```
+
+If the current branch does not have an upstream configured, set it to the
+same-named branch on `origin` the first time:
+
+```powershell
+git push --set-upstream origin HEAD
+```
+
+Before committing, confirm that `.venv/`, `.env`, `uploaded_docs/`, and
+generated index files are not staged. After the push, GitHub will show the
+updated branch and offer the option to open or update a pull request.
